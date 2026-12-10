@@ -1,0 +1,36 @@
+// Lokale Einstellungen (localStorage). Keine Token hier – die liegen nur in sessionStorage bzw. als nicht exportierbarer Schlüssel in IndexedDB.
+import { useSyncExternalStore } from 'react'
+import type { FeedbackMode } from './data/types'
+
+export interface Settings {
+  theme: 'auto' | 'light' | 'dark'
+  /** Latenz-Korrektur des Mikrofons in Millisekunden (zusätzlich zur automatisch gemeldeten) */
+  offsetMs: number
+  useMic: boolean
+  showOthers: boolean
+  feedback: FeedbackMode
+  headphonesAck: boolean
+  clickVolume: number
+}
+const KEY = 'chor.settings'
+const DEFAULTS: Settings = { theme: 'auto', offsetMs: 0, useMic: true, showOthers: true, feedback: 'live', headphonesAck: false, clickVolume: 0.5 }
+
+function load(): Settings {
+  try { return { ...DEFAULTS, ...(JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Settings>) } } catch { return { ...DEFAULTS } }
+}
+let state = load()
+const listeners = new Set<() => void>()
+export const getSettings = () => state
+export function setSettings(p: Partial<Settings>) {
+  state = { ...state, ...p }
+  try { localStorage.setItem(KEY, JSON.stringify(state)) } catch { /* ignorieren */ }
+  listeners.forEach((l) => l())
+}
+export function useSettings(): Settings {
+  return useSyncExternalStore((l) => { listeners.add(l); return () => { listeners.delete(l) } }, getSettings)
+}
+
+/** Gemerkte Melodiestimme je Lied (lokal). */
+export const melodyKey = (songId: string) => `chor.melody.${songId}`
+export function rememberedMelody(songId: string): string | null { try { return localStorage.getItem(melodyKey(songId)) } catch { return null } }
+export function rememberMelody(songId: string, voice: string) { try { localStorage.setItem(melodyKey(songId), voice) } catch { /* ignorieren */ } }
