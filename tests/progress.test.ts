@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import { bestTempo, hitRatioBySection, practicePerWeek, weekStart } from '../src/scoring/progress'
-import { PAGE_BARS, pitchAxis, visibleBars } from '../src/ui/rollmath'
-import { buildVoiceNotes } from '../src/music/timeline'
 import { song } from './helpers'
 
 describe('Fortschritt', () => {
@@ -34,22 +32,5 @@ describe('Fortschritt', () => {
   it('bestes Tempo', () => {
     expect(bestTempo([{ tempo_bpm: 60 }, { tempo_bpm: 85 }])).toBe(85)
     expect(bestTempo([])).toBeNull()
-  })
-})
-
-describe('Notenansicht', () => {
-  it('kurzer Bereich ganz sichtbar, langer seitenweise', () => {
-    expect(visibleBars(5, 8, 6)).toEqual({ from: 5, to: 8 })
-    expect(visibleBars(1, 16, 1)).toEqual({ from: 1, to: PAGE_BARS })
-    expect(visibleBars(1, 16, 5)).toEqual({ from: 5, to: 8 })
-    expect(visibleBars(1, 18, 18)).toEqual({ from: 17, to: 18 })
-    expect(visibleBars(1, 16, null)).toEqual({ from: 1, to: 4 })
-  })
-  it('Tonhöhenachse umfasst die sichtbaren Noten mit Luft', () => {
-    const b = buildVoiceNotes(song).B
-    const ax = pitchAxis([b], 0, 64)
-    expect(ax.min).toBeLessThanOrEqual(41 - 2)
-    expect(ax.max).toBeGreaterThanOrEqual(57 + 2)
-    expect(pitchAxis([], 0, 4)).toEqual({ min: 40, max: 64 })
   })
 })

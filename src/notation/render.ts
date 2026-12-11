@@ -1,7 +1,8 @@
 // Zeichnet das Notenband (Canvas 2D) aus einem SongLayout. SMuFL-Glyphen aus Bravura, Linien und Flächen selbst.
 // Das Band ist zeitlinear: x = anchorX + (Schlag − startBeat) · ppb. Gezeichnet wird nur, was im Fenster liegt.
 import type { SongData } from '../data/types'
-import { beatX, visibleItems, type NoteItem, type RestItem, type SongLayout, type VoiceLayout } from './layout'
+import { beatX, resultKey, visibleBars, type NoteItem, type RestItem, type SongLayout, type VoiceLayout } from './layout'
+import { passInfo } from '../music/flow'
 import { FONT, G, glyph, timeSigDigits, W } from './smufl'
 import { keyAlterations, keySigPosition } from './pitch'
 
@@ -59,10 +60,12 @@ export interface DrawState {
   pal: Palette
   layout: SongLayout
   song: SongData
+  /** Spielfolge: gedruckte Takte in Spielreihenfolge; die Zeit des Bandes läuft in Folgetakten */
+  seq: number[]
   startBeat: number
   anchorX: number
   showLesekopf: boolean
-  /** Bereich (Schläge), außerhalb dunkler */
+  /** Bereich (Folge-Schläge), außerhalb dunkler */
   range?: { from: number; to: number }
   results?: Map<string, ResultMark>
   drifts?: { beat: number; label: string }[]
@@ -139,9 +142,9 @@ function drawLedgers(ctx: CanvasRenderingContext2D, row: Row, x: number, w: numb
 
 const headW = (n: NoteItem) => (n.piece.value === 'whole' ? W.noteheadWhole : W.noteheadBlack)
 
-function drawNote(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, n: NoteItem, color: string, outline: string | null) {
+function drawNote(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, n: NoteItem, shift: number, color: string, outline: string | null) {
   const sp = row.sp
-  const x = beatX(n.start, st.startBeat, st.anchorX, st.geo.ppb)
+  const x = beatX(n.start + shift, st.startBeat, st.anchorX, st.geo.ppb)
   const y = row.staffBottom - (n.pos * sp) / 2
   ctx.fillStyle = color
   ctx.strokeStyle = color
@@ -188,11 +191,11 @@ function drawNote(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, n: Not
   }
 }
 
-function drawTie(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, n: NoteItem, color: string) {
+function drawTie(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, n: NoteItem, shift: number, color: string) {
   const sp = row.sp
   const ppb = st.geo.ppb
-  const x0 = beatX(n.start, st.startBeat, st.anchorX, ppb) + headW(n) * sp * 0.7
-  const x1 = beatX(n.start + n.dur, st.startBeat, st.anchorX, ppb) + 0.35 * sp
+  const x0 = beatX(n.start + shift, st.startBeat, st.anchorX, ppb) + headW(n) * sp * 0.7
+  const x1 = beatX(n.start + shift + n.dur, st.startBeat, st.anchorX, ppb) + 0.35 * sp
   if (x1 - x0 < 3) return
   const y = row.staffBottom - (n.pos * sp) / 2
   const dir = n.stemUp ? 1 : -1 // Bogen auf der Seite gegenüber dem Hals
@@ -206,10 +209,10 @@ function drawTie(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, n: Note
   ctx.stroke()
 }
 
-function drawRest(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, r: RestItem, color: string) {
+function drawRest(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, r: RestItem, shift: number, color: string) {
   const sp = row.sp
   const ppb = st.geo.ppb
-  let x = beatX(r.start, st.startBeat, st.anchorX, ppb)
+  let x = beatX(r.start + shift, st.startBeat, st.anchorX, ppb)
   ctx.fillStyle = color
   ctx.font = font(sp)
   ctx.textBaseline = 'alphabetic'
@@ -263,90 +266,93 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
     ctx.fillRect(x0, geo.header - 8, x1 - x0, 3)
   }
 
+  const vbars = visibleBars(st.seq, bpb, fromBeat, toBeat)
+  const info = passInfo(st.seq)
   for (const row of geo.rows) {
     const mute = row.own ? pal.ink : pal.grey
     staffLines(ctx, row, geo.leftW, W_, row.own ? pal.ink : pal.faint)
-    // Taktstriche
+    // Taktstriche (an Sprungstellen doppelt, damit man die Wiederholung sieht)
     ctx.strokeStyle = row.own ? pal.ink : pal.grey
     ctx.lineWidth = row.own ? 1.1 : 0.8
     ctx.beginPath()
-    for (let bar = Math.max(1, Math.floor(fromBeat / bpb)); bar <= Math.min(layout.bars + 1, Math.ceil(toBeat / bpb) + 1); bar++) {
-      const x = Math.round(X((bar - 1) * bpb) - geo.barPad) + 0.5
+    const lastK = vbars.length ? vbars[vbars.length - 1].k : -1
+    for (const vb of vbars) {
+      const x = Math.round(X(vb.k * bpb) - geo.barPad) + 0.5
       ctx.moveTo(x, row.staffTop); ctx.lineTo(x, row.staffBottom)
+      if (vb.k > 0 && st.seq[vb.k - 1] + 1 !== vb.bar) { ctx.moveTo(x - 3, row.staffTop); ctx.lineTo(x - 3, row.staffBottom) }
+    }
+    if (lastK === st.seq.length - 1 || toBeat >= st.seq.length * bpb) {
+      const x = Math.round(X(st.seq.length * bpb) - geo.barPad) + 0.5
+      ctx.moveTo(x - 4, row.staffTop); ctx.lineTo(x - 4, row.staffBottom)
     }
     ctx.stroke()
-    if (toBeat >= layout.bars * bpb) { // Schlussstrich
-      const x = Math.round(X(layout.bars * bpb) - geo.barPad)
+    if (toBeat >= st.seq.length * bpb) { // Schlussstrich
+      const x = Math.round(X(st.seq.length * bpb) - geo.barPad)
       ctx.fillStyle = mute
-      ctx.fillRect(x - 3, row.staffTop, 3, row.staffBottom - row.staffTop)
+      ctx.fillRect(x - 1, row.staffTop, 3, row.staffBottom - row.staffTop)
     }
-    // Ergebnisse unter/hinter den eigenen Noten
-    const notes = visibleItems(row.layout.notes, fromBeat, toBeat, 4)
-    if (row.own && st.results) {
+    for (const vb of vbars) {
+      const notes = row.layout.notesByBar.get(vb.bar) ?? []
+      // Ergebnisse unter/hinter den eigenen Noten
+      if (row.own && st.results) {
+        for (const n of notes) {
+          if (n.midi === null || !n.scoreKey) continue
+          const res = st.results.get(resultKey(vb.k, vb.bar, n.scoreKey, bpb))
+          if (!res) continue
+          const x0 = X(n.start + vb.shift)
+          const w = Math.max(6, n.dur * ppb - 3)
+          const col = res.status === 'hit' ? pal.hit : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
+          if (res.status !== 'missed') {
+            ctx.globalAlpha = 0.2; ctx.fillStyle = col
+            ctx.fillRect(x0 - 3, row.staffTop - 0.9 * row.sp, w + 3, 4 * row.sp + 1.8 * row.sp)
+            ctx.globalAlpha = 1
+          }
+          const by = row.markY
+          const bh = Math.max(8, 0.85 * row.sp)
+          if (res.status === 'hit') { ctx.fillStyle = pal.hit; ctx.fillRect(x0, by, w, bh) }
+          else if (res.status === 'octave') {
+            ctx.fillStyle = pal.octave; ctx.fillRect(x0, by, w, bh)
+            ctx.strokeStyle = pal.ink; ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, by + 0.5, w - 1, bh - 1)
+            if (w >= 16) { ctx.fillStyle = pal.ink; ctx.font = `600 ${Math.round(bh * 0.8)}px ${MONO}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'center'; ctx.fillText('8', x0 + w / 2, by + bh / 2 + 0.5) }
+          } else if (res.status === 'wrong') {
+            ctx.fillStyle = st.hatch ?? pal.drift; ctx.fillRect(x0, by, w, bh)
+            ctx.strokeStyle = pal.ink; ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, by + 0.5, w - 1, bh - 1)
+          } else {
+            ctx.strokeStyle = pal.grey; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]); ctx.strokeRect(x0 + 0.75, by + 0.75, w - 1.5, bh - 1.5); ctx.setLineDash([])
+          }
+          if (res.status === 'wrong' && res.sungMidi !== null) { // gesungener Ton als Raute auf der Linie
+            const sy = contY(row, res.sungMidi)
+            const cx = x0 + 0.6 * row.sp
+            ctx.fillStyle = pal.drift; ctx.strokeStyle = pal.ink; ctx.lineWidth = 1
+            ctx.beginPath(); ctx.moveTo(cx, sy - 4); ctx.lineTo(cx + 4, sy); ctx.lineTo(cx, sy + 4); ctx.lineTo(cx - 4, sy); ctx.closePath(); ctx.fill(); ctx.stroke()
+          }
+        }
+      }
+      for (const r of row.layout.restsByBar.get(vb.bar) ?? []) drawRest(ctx, st, row, r, vb.shift, mute)
       for (const n of notes) {
-        if (n.midi === null || !n.scoreKey) continue
-        const res = st.results.get(n.scoreKey)
-        if (!res) continue
-        // nur das erste Stück einer gebundenen Note markieren; Folgestücke verlängern den Balken unten nicht (gleiche Dauer wie der Treffer)
-        const first = notes.find((m) => m.scoreKey === n.scoreKey && m.start <= n.start)
-        void first
-        const x0 = X(n.start)
-        const w = Math.max(6, n.dur * ppb - 3)
-        const col = res.status === 'hit' ? pal.hit : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
-        if (res.status !== 'missed') {
-          ctx.globalAlpha = 0.2; ctx.fillStyle = col
-          ctx.fillRect(x0 - 3, row.staffTop - 0.9 * row.sp, w + 3, 4 * row.sp + 1.8 * row.sp)
-          ctx.globalAlpha = 1
+        let color = mute
+        let outline: string | null = null
+        const res = row.own && n.scoreKey ? st.results?.get(resultKey(vb.k, vb.bar, n.scoreKey, bpb)) : undefined
+        if (res) {
+          color = res.status === 'hit' ? pal.hit : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
+          if (res.status === 'octave' || res.status === 'wrong') outline = pal.ink
         }
-        const by = row.markY
-        const bh = Math.max(8, 0.85 * row.sp)
-        if (res.status === 'hit') { ctx.fillStyle = pal.hit; ctx.fillRect(x0, by, w, bh) }
-        else if (res.status === 'octave') {
-          ctx.fillStyle = pal.octave; ctx.fillRect(x0, by, w, bh)
-          ctx.strokeStyle = pal.ink; ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, by + 0.5, w - 1, bh - 1)
-          if (w >= 16) { ctx.fillStyle = pal.ink; ctx.font = `600 ${Math.round(bh * 0.8)}px ${MONO}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'center'; ctx.fillText('8', x0 + w / 2, by + bh / 2 + 0.5) }
-        } else if (res.status === 'wrong') {
-          ctx.fillStyle = st.hatch ?? pal.drift; ctx.fillRect(x0, by, w, bh)
-          ctx.strokeStyle = pal.ink; ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, by + 0.5, w - 1, bh - 1)
-        } else {
-          ctx.strokeStyle = pal.grey; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]); ctx.strokeRect(x0 + 0.75, by + 0.75, w - 1.5, bh - 1.5); ctx.setLineDash([])
+        drawNote(ctx, st, row, n, vb.shift, color, outline)
+        if (n.tieNext) drawTie(ctx, st, row, n, vb.shift, color)
+        if (n.uncertain && row.own) {
+          ctx.fillStyle = pal.drift; ctx.font = `700 ${Math.round(row.sp * 1.1)}px ${SANS}`; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'
+          ctx.fillText('?', X(n.start + vb.shift) + 1.4 * row.sp, row.staffTop - 0.6 * row.sp)
         }
-        if (res.status === 'wrong' && res.sungMidi !== null) { // gesungener Ton als Raute auf der Linie
-          const sy = contY(row, res.sungMidi)
-          const cx = x0 + 0.6 * row.sp
-          ctx.fillStyle = pal.drift; ctx.strokeStyle = pal.ink; ctx.lineWidth = 1
-          ctx.beginPath(); ctx.moveTo(cx, sy - 4); ctx.lineTo(cx + 4, sy); ctx.lineTo(cx, sy + 4); ctx.lineTo(cx - 4, sy); ctx.closePath(); ctx.fill(); ctx.stroke()
-        }
-      }
-    }
-    // Pausen
-    for (const r of visibleItems(row.layout.rests, fromBeat, toBeat, 4)) drawRest(ctx, st, row, r, mute)
-    // Noten
-    for (const n of notes) {
-      let color = mute
-      let outline: string | null = null
-      const res = row.own && n.scoreKey ? st.results?.get(n.scoreKey) : undefined
-      if (res) {
-        color = res.status === 'hit' ? pal.hit : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
-        if (res.status === 'octave' || res.status === 'wrong') outline = pal.ink
-      }
-      drawNote(ctx, st, row, n, color, outline)
-      if (n.tieNext) drawTie(ctx, st, row, n, color)
-      if (n.uncertain && row.own) {
-        ctx.fillStyle = pal.drift; ctx.font = `700 ${Math.round(row.sp * 1.1)}px ${SANS}`; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'
-        ctx.fillText('?', X(n.start) + 1.4 * row.sp, row.staffTop - 0.6 * row.sp)
       }
     }
   }
 
-  // Kopf: Taktzahlen, Studierbuchstaben, Akkorde
+  // Kopf: Taktzahlen (bei Wiederholung mit Durchgang), Studierbuchstaben, Akkorde
   ctx.textBaseline = 'alphabetic'
   ctx.textAlign = 'left'
-  const firstBar = Math.max(1, Math.floor(fromBeat / bpb))
-  const lastBar = Math.min(layout.bars, Math.ceil(toBeat / bpb))
-  for (let bar = firstBar; bar <= lastBar; bar++) {
-    const x = X((bar - 1) * bpb) - geo.barPad + 5
-    const sec = st.song.sections?.find((s) => s.bar === bar)
+  for (const vb of vbars) {
+    const x = X(vb.k * bpb) - geo.barPad + 5
+    const sec = st.song.sections?.find((s) => s.bar === vb.bar)
     let tx = x
     ctx.font = `500 ${geo.compact ? 11 : 12}px ${MONO}`
     ctx.fillStyle = pal.grey
@@ -358,14 +364,14 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
       tx = x + tw + 5
       ctx.font = `500 ${geo.compact ? 11 : 12}px ${MONO}`; ctx.fillStyle = pal.grey
     }
-    ctx.fillText(String(bar), tx, 17)
-  }
-  ctx.font = `600 ${geo.compact ? 12 : 13}px ${SANS}`
-  ctx.fillStyle = pal.ink
-  for (const c of st.song.chords ?? []) {
-    const b = (c.bar - 1) * bpb + c.beat
-    if (b < fromBeat || b > toBeat) continue
-    ctx.fillText(c.symbol, X(b) + (c.beat === 0 ? -geo.barPad + 5 : 0), geo.header - 8)
+    const pi = info[vb.k]
+    ctx.fillText(pi && pi.times > 1 ? `${vb.bar} · ${pi.time}.` : String(vb.bar), tx, 17)
+    ctx.font = `600 ${geo.compact ? 12 : 13}px ${SANS}`
+    ctx.fillStyle = pal.ink
+    for (const c of st.song.chords ?? []) {
+      if (c.bar !== vb.bar) continue
+      ctx.fillText(c.symbol, X((vb.bar - 1) * bpb + c.beat + vb.shift) + (c.beat === 0 ? -geo.barPad + 5 : 0), geo.header - 8)
+    }
   }
 
   // gesungene Linie

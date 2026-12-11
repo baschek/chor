@@ -28,11 +28,11 @@ export default function ProgressScreen() {
   }
 
   return (
-    <section aria-labelledby="h-prog">
-      <h2 id="h-prog">Verlauf</h2>
+    <div className="page">
+      <div className="pagehead"><h1>Verlauf</h1></div>
       {sessions.length === 0 ? <p className="muted">Noch keine Sitzungen. Sie entstehen, wenn du mit Mikrofon übst.</p> : (
         <>
-          <div className="card">
+          <div className="block">
             <h3>Übezeit pro Woche</h3>
             <ul className="bars" aria-label="Übezeit pro Woche">
               {weeks.map((w) => (
@@ -44,8 +44,8 @@ export default function ProgressScreen() {
               ))}
             </ul>
           </div>
-          <div className="card">
-            <div className="row wrap gap between">
+          <div className="block">
+            <div className="row" style={{ gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
               <h3>Lied</h3>
               <select value={sel} onChange={(e) => setSongId(e.target.value)} aria-label="Lied für den Verlauf">
                 {songs.map((s) => <option key={s.id} value={s.id}>{s.data.title}</option>)}
@@ -86,6 +86,6 @@ export default function ProgressScreen() {
           </div>
         </>
       )}
-    </section>
+    </div>
   )
 }

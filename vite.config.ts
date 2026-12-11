@@ -10,6 +10,9 @@ import { VitePWA } from 'vite-plugin-pwa'
  *  - script-src: nur 'self'; Inline-Skripte (falls ein Plugin welche einfügt) werden beim Build per SHA-256 freigegeben.
  *  - style-src: nur 'self'. React setzt style={...} über das CSSOM (erlaubt), es gibt kein <style> und kein style="" im HTML.
  *  - img-src: 'self' (icon.svg); kein data:. Der Canvas der Notenansicht braucht keine Bildquelle.
+ *  - font-src: 'self'. Archivo, Martian Mono und Bravura (Notenzeichen) kommen per @fontsource aus dem eigenen Build; assetsInlineLimit: 0
+ *    verhindert, dass Vite Schriften als data:-URL einbettet (die CSP würde sie blockieren).
+ *  - media-src 'none': die eigene Aufnahme wird per Web Audio dekodiert (IndexedDB), nie über ein Medienelement.
  *  - connect-src: 'self', https://*.ts.net (TESS, Adresse wird zur Laufzeit eingegeben) und zusätzlich der Ursprung von VITE_TESS_URL,
  *    falls beim Bauen gesetzt und nicht *.ts.net. Web Audio, Mikrofon (getUserMedia) und der Service Worker brauchen keine weitere Freigabe.
  *  - worker-src 'self': Workbox-Service-Worker (sw.js); es gibt keine eigenen Web Worker und keine Audio-Worklets (siehe src/audio/mic.ts).
@@ -69,8 +72,8 @@ export default defineConfig(({ mode }) => ({
         description: 'Chorstimme halten: Üben mit Mikrofon-Feedback',
         lang: 'de',
         display: 'standalone',
-        background_color: '#14202b',
-        theme_color: '#14202b',
+        background_color: '#F3F3EF',
+        theme_color: '#F3F3EF',
         start_url: '/chor/',
         scope: '/chor/',
         icons: [
@@ -79,9 +82,9 @@ export default defineConfig(({ mode }) => ({
           { src: 'icon-512.png', sizes: '512x512', type: 'image/png' },
         ],
       },
-      workbox: { globPatterns: ['**/*.{js,css,html,svg,png}'], navigateFallback: 'index.html' },
+      workbox: { globPatterns: ['**/*.{js,css,html,svg,png}', 'assets/*latin-*.woff2', 'assets/bravura-*.woff2'], navigateFallback: 'index.html' },
     }),
   ],
-  build: { chunkSizeWarningLimit: 600 },
+  build: { chunkSizeWarningLimit: 600, assetsInlineLimit: 0 },
   test: { environment: 'node', include: ['tests/**/*.test.ts'] },
 }))

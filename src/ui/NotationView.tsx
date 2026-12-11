@@ -7,29 +7,34 @@ import { computeGeometry, draw, makeHatch, readPalette, type DrawState, type Pal
 import { practice } from '../session/practice'
 import { segBeat, segCtx, type ScoredNote } from '../scoring/analyze'
 
-function resultMap(notes: ScoredNote[] | undefined | null): Map<string, ResultMark> {
+/** Ergebnisse je Folgetakt und Note (bei Schleifen gewinnt der letzte Durchlauf). */
+export function resultMap(notes: ScoredNote[] | undefined | null): Map<string, ResultMark> {
   const m = new Map<string, ResultMark>()
-  for (const s of notes ?? []) m.set(`${s.note.start}|${s.note.midi}`, { status: s.score.status, sungMidi: s.score.sungMidi }) // bei Schleifen gewinnt der letzte Durchlauf
+  for (const s of notes ?? []) m.set(`${s.k}|${s.note.start}|${s.note.midi}`, { status: s.score.status, sungMidi: s.score.sungMidi })
   return m
 }
 
 export interface LiveProps {
   mode: 'live'
-  fromBar: number
-  toBar: number
+  /** Spielfolge der Fassung und Übungsbereich darin (Folge-Indizes, einschließlich) */
+  seq: number[]
+  k0: number
+  k1: number
   running: boolean
   feedback: FeedbackMode
 }
 export interface StaticProps {
   mode: 'static'
-  /** erster sichtbarer Takt und Zahl der Takte im Fenster */
-  fromBar: number
+  seq: number[]
+  /** erster sichtbarer Folgetakt und Zahl der Takte im Fenster */
+  fromK: number
   bars: number
   results?: ScoredNote[] | null
-  drifts?: { bar: number; beat: number; label: string }[]
-  mark?: { fromBar: number; toBar: number; voice: string }
-  /** Übungsbereich (Takte), außerhalb abgedunkelt */
-  range?: { fromBar: number; toBar: number }
+  /** Abdriften an Folge-Schlägen */
+  drifts?: { beat: number; label: string }[]
+  mark?: { fromK: number; toK: number }
+  /** Übungsbereich (Folge-Indizes), außerhalb abgedunkelt */
+  range?: { k0: number; k1: number }
 }
 type Props = (LiveProps | StaticProps) & { song: SongData; own: string; showOthers: boolean; label: string }
 
@@ -93,7 +98,7 @@ export default function NotationView(props: Props) {
       if (p.mode === 'live') {
         const player = practice.player
         const playing = running && player
-        const startBeat = (p.fromBar - 1) * bpb
+        const startBeat = p.k0 * bpb
         const cur = playing ? (player as NonNullable<typeof player>).currentBeat : startBeat
         const anchorX = geo.leftW + Math.round((w - geo.leftW) * 0.36)
         const analysis = practice.analysis
@@ -113,20 +118,20 @@ export default function NotationView(props: Props) {
         }
         const counting = playing && practice.snap.countingIn
         st = {
-          geo, pal, layout, song: p.song, startBeat: cur, anchorX, showLesekopf: true, hatch,
-          range: { from: (p.fromBar - 1) * bpb, to: p.toBar * bpb },
+          geo, pal, layout, song: p.song, seq: p.seq, startBeat: cur, anchorX, showLesekopf: true, hatch,
+          range: { from: p.k0 * bpb, to: (p.k1 + 1) * bpb },
           results: showRes ? resMap : undefined, sung,
           countIn: counting ? `Einzählen … ${Math.max(1, Math.ceil(startBeat - cur))}` : null,
         }
       } else {
-        const startBeat = (p.fromBar - 1) * bpb
+        const startBeat = p.fromK * bpb
         const anchorX = geo.leftW + geo.barPad
         st = {
-          geo, pal, layout, song: p.song, startBeat, anchorX, showLesekopf: false, hatch,
-          range: p.range ? { from: (p.range.fromBar - 1) * bpb, to: p.range.toBar * bpb } : undefined,
+          geo, pal, layout, song: p.song, seq: p.seq, startBeat, anchorX, showLesekopf: false, hatch,
+          range: p.range ? { from: p.range.k0 * bpb, to: (p.range.k1 + 1) * bpb } : undefined,
           results: p.results ? resultMap(p.results) : undefined,
-          drifts: p.drifts?.map((d) => ({ beat: (d.bar - 1) * bpb + d.beat, label: d.label })),
-          mark: p.mark ? { fromBeat: (p.mark.fromBar - 1) * bpb, toBeat: p.mark.toBar * bpb, voice: p.mark.voice } : undefined,
+          drifts: p.drifts,
+          mark: p.mark ? { fromBeat: p.mark.fromK * bpb, toBeat: (p.mark.toK + 1) * bpb, voice: '' } : undefined,
         }
       }
       draw(ctx, st)

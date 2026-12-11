@@ -13,7 +13,7 @@ export interface Settings {
   clickVolume: number
 }
 const KEY = 'chor.settings'
-const DEFAULTS: Settings = { theme: 'auto', offsetMs: 0, useMic: true, showOthers: true, feedback: 'live', headphonesAck: false, clickVolume: 0.5 }
+const DEFAULTS: Settings = { theme: 'light', offsetMs: 0, useMic: true, showOthers: true, feedback: 'live', headphonesAck: false, clickVolume: 0.5 }
 
 function load(): Settings {
   try { return { ...DEFAULTS, ...(JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Settings>) } } catch { return { ...DEFAULTS } }

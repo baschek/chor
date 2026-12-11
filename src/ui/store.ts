@@ -1,14 +1,15 @@
 import { useSyncExternalStore } from 'react'
 import type { App } from '../app'
 
-export type Screen = 'songs' | 'practice' | 'progress' | 'settings'
+export type Screen = 'songs' | 'practice' | 'progress' | 'settings' | 'review'
 export interface UIState {
   screen: Screen
   practiceSongId: string | null
+  reviewSongId: string | null
   loggedOut: boolean
   toast: string | null
 }
-let state: UIState = { screen: 'songs', practiceSongId: null, loggedOut: false, toast: null }
+let state: UIState = { screen: 'songs', practiceSongId: null, reviewSongId: null, loggedOut: false, toast: null }
 const listeners = new Set<() => void>()
 export const getUI = () => state
 export function setUI(p: Partial<UIState>) { state = { ...state, ...p }; listeners.forEach((l) => l()) }

@@ -4,6 +4,7 @@ import { syncNow } from './actions'
 import { useSyncState } from './hooks'
 import PracticeScreen from './PracticeScreen'
 import ProgressScreen from './ProgressScreen'
+import ReviewScreen from './ReviewScreen'
 import SettingsScreen, { statusLabel } from './SettingsScreen'
 import SongsScreen from './SongsScreen'
 import { getApp, setUI, useUI, type Screen } from './store'
@@ -29,19 +30,23 @@ export default function App() {
   }, [])
 
   const label = statusLabel(app.demo, sync.health, ui.loggedOut)
-  const kind = app.demo ? 'demo' : label === 'verbunden' ? 'ok' : label === 'offline' ? 'offline' : 'bad'
+  const kind = app.demo ? 'demo' : label === 'verbunden' ? '' : label === 'offline' ? 'off' : 'bad'
+  const active: Screen = ui.screen === 'review' ? 'songs' : ui.screen
   return (
     <div className="app">
       <a className="skip" href="#main">Zum Inhalt</a>
-      <header>
-        <h1>Chor</h1>
-        <nav aria-label="Bereiche">
-          {TABS.map((t) => (
-            <button key={t.id} type="button" className={ui.screen === t.id ? 'tab sel' : 'tab'} aria-current={ui.screen === t.id ? 'page' : undefined} onClick={() => setUI({ screen: t.id })}>{t.label}</button>
-          ))}
-        </nav>
-        <button type="button" className={`chip ${kind}`} onClick={() => (ui.loggedOut ? setUI({ screen: 'settings' }) : syncNow())} title="Jetzt synchronisieren" aria-label={`Verbindung: ${label}${sync.pending ? `, ${sync.pending} Änderungen warten` : ''}. Klicken zum Synchronisieren.`}>
-          {sync.phase === 'syncing' ? '⟳ ' : '● '}{label}{sync.pending ? ` · ${sync.pending}` : ''}
+      <header className="top">
+        <div className="l">
+          <span className="brand">Chor</span>
+          <nav aria-label="Bereiche">
+            {TABS.map((t) => (
+              <button key={t.id} type="button" className={active === t.id ? 'tab sel' : 'tab'} aria-current={active === t.id ? 'page' : undefined} onClick={() => setUI({ screen: t.id })}>{t.label}</button>
+            ))}
+          </nav>
+        </div>
+        <button type="button" className="status" onClick={() => (ui.loggedOut ? setUI({ screen: 'settings' }) : syncNow())} title="Jetzt synchronisieren" aria-label={`Verbindung: ${label}${sync.pending ? `, ${sync.pending} Änderungen warten` : ''}. Klicken zum Synchronisieren.`}>
+          <i className={`sq ${kind}`} />
+          {sync.phase === 'syncing' ? 'synchronisiere …' : label}{sync.pending ? ` · ${sync.pending} offen` : ''}{!sync.pending && sync.lastSyncAt ? ` · Abgleich ${new Date(sync.lastSyncAt).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })}` : ''}
         </button>
       </header>
       <main id="main">
@@ -49,6 +54,7 @@ export default function App() {
         {ui.screen === 'practice' && <PracticeScreen />}
         {ui.screen === 'progress' && <ProgressScreen />}
         {ui.screen === 'settings' && <SettingsScreen />}
+        {ui.screen === 'review' && <ReviewScreen />}
       </main>
       {ui.toast && <div className="toast" role="status">{ui.toast}</div>}
     </div>

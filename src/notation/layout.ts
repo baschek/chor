@@ -86,6 +86,9 @@ export interface VoiceLayout {
   shift: number
   notes: NoteItem[]
   rests: RestItem[]
+  /** dieselben Elemente nach Takt gruppiert (für die Anzeige in Spielfolge) */
+  notesByBar: Map<number, NoteItem[]>
+  restsByBar: Map<number, RestItem[]>
 }
 export interface SongLayout {
   bpb: number
@@ -190,7 +193,11 @@ export function buildLayout(song: SongData): SongLayout {
         for (const r of restPieces(from, to, b0)) rests.push({ type: 'rest', voice: v.id, start: r.start, dur: r.piece.beats, piece: r.piece, bar, wholeBar: false })
       }
     }
-    return { id: v.id, name: v.name, clef, shift: octaveShift(v), notes: pieces, rests }
+    const notesByBar = new Map<number, NoteItem[]>()
+    for (const n of pieces) { const l = notesByBar.get(n.bar); if (l) l.push(n); else notesByBar.set(n.bar, [n]) }
+    const restsByBar = new Map<number, RestItem[]>()
+    for (const r of rests) { const l = restsByBar.get(r.bar); if (l) l.push(r); else restsByBar.set(r.bar, [r]) }
+    return { id: v.id, name: v.name, clef, shift: octaveShift(v), notes: pieces, rests, notesByBar, restsByBar }
   })
   return { bpb, bars: song.bars, fifths, timeNum: num, timeDen: den, voices }
 }
@@ -224,3 +231,18 @@ export const beatX = (beat: number, startBeat: number, anchorX: number, ppb: num
 export const barX = (bar: number, bpb: number, startBeat: number, anchorX: number, ppb: number) => beatX((bar - 1) * bpb, startBeat, anchorX, ppb)
 /** Schlag zu einer x-Position. */
 export const xToBeat = (x: number, startBeat: number, anchorX: number, ppb: number) => startBeat + (x - anchorX) / ppb
+
+/** Folgetakte, die im Fenster [fromBeat, toBeat) (Folge-Schläge) sichtbar sind: Index k, gedruckter Takt und Verschiebung gegenüber der gedruckten Zeit. */
+export function visibleBars(seq: number[], bpb: number, fromBeat: number, toBeat: number): { k: number; bar: number; shift: number }[] {
+  const out: { k: number; bar: number; shift: number }[] = []
+  const k0 = Math.max(0, Math.floor(fromBeat / bpb))
+  const k1 = Math.min(seq.length - 1, Math.ceil(toBeat / bpb))
+  for (let k = k0; k <= k1; k++) out.push({ k, bar: seq[k], shift: (k - (seq[k] - 1)) * bpb })
+  return out
+}
+/** Schlüssel der Bewertung einer Note im Folgetakt k (für gebundene Folgestücke wird auf den Takt des Notenbeginns zurückgerechnet). */
+export function resultKey(k: number, bar: number, scoreKey: string, bpb: number): string {
+  const start = Number(scoreKey.split('|')[0])
+  const noteBar = Math.floor(start / bpb + EPS) + 1
+  return `${k - (bar - noteBar)}|${scoreKey}`
+}
