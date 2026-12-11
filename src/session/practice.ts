@@ -303,7 +303,7 @@ class Practice {
       this.runCache = { key, buffers }
       this.set({ recMsg: null })
     }
-    player.setRecording({ runs, raw, buffers })
+    player.setRecording({ runs, raw, buffers, bpm: s.bpm })
     player.setGaps(gaps)
     player.pitchOffset = original ? transpose : 0
     player.setSources(rs.source === 'recording' ? 0 : rs.synthVol, rs.recVol)
@@ -346,6 +346,21 @@ class Practice {
     const v = Math.max(20, Math.min(300, Math.round(bpm)))
     this.set({ bpm: v })
     this.player?.setBpm(v)
+    // Läuft eine Aufnahme mit: nach kurzer Pause (Regler wird noch gezogen) neu dehnen, damit Tonhöhe und Klang bleiben
+    if (this.player?.playing && this.player.hasRecording) {
+      if (this.rebuildTimer) clearTimeout(this.rebuildTimer)
+      this.rebuildTimer = setTimeout(() => { this.rebuildTimer = null; void this.restretch() }, 350)
+    }
+  }
+  private rebuildTimer: ReturnType<typeof setTimeout> | null = null
+  private restretchSeq = 0
+  private async restretch() {
+    const player = this.player
+    if (!player?.playing) return
+    const my = ++this.restretchSeq
+    const bpm = this.snap.bpm
+    const ok = await this.prepareRecording(player)
+    if (ok && my === this.restretchSeq && player.playing && this.snap.bpm === bpm) player.resumeRec()
   }
   setRange(fromBar: number, toBar: number) {
     const bars = this.song?.bars ?? 1

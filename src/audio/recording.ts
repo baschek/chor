@@ -194,3 +194,20 @@ export function buildRunBuffers(ctx: BaseAudioContext, raw: AudioBuffer, runs: R
   }
   return out
 }
+
+export interface RunSlice { buffer: AudioBuffer; /** Liedschlag, ab dem das Stück läuft */ atBeat: number; /** zusätzliche Verzögerung (s) */ lead: number; offset: number; duration: number; rate: number }
+
+/** Stücke der gedehnten Puffer ab Liedschlag `fromBeat` bei `bpm` (Pufferzeit je Schlag = 60/bpm · Abspielrate). Rein. */
+export function runBufferSlices(buffers: RunBuffer[], fromBeat: number, bpm: number): RunSlice[] {
+  const out: RunSlice[] = []
+  for (const rb of buffers) {
+    if (rb.run.vEnd <= fromBeat + 1e-9) continue
+    const v = Math.max(rb.run.vStart, fromBeat)
+    const elapsed = ((v - rb.run.vStart) * 60) / bpm
+    if (elapsed < rb.delay) { out.push({ buffer: rb.buffer, atBeat: v, lead: rb.delay - elapsed, offset: rb.offset, duration: rb.duration, rate: rb.playRate }); continue }
+    const cut = (elapsed - rb.delay) * rb.playRate
+    if (cut >= rb.duration - 1e-3) continue
+    out.push({ buffer: rb.buffer, atBeat: v, lead: 0, offset: rb.offset + cut, duration: rb.duration - cut, rate: rb.playRate })
+  }
+  return out
+}

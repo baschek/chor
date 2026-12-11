@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { estimateFromTaps, matchAuto, needsStretch, planRuns, stretch } from '../src/audio/recording'
+import { estimateFromTaps, matchAuto, needsStretch, planRuns, runBufferSlices, stretch } from '../src/audio/recording'
 
 const taps = (offset: number, period: number, n: number, jitter = 0, skip: number[] = []) =>
   Array.from({ length: n }, (_, i) => i).filter((i) => !skip.includes(i)).map((i) => offset + i * period + (jitter ? Math.sin(i * 12.9898) * jitter : 0))
@@ -120,5 +120,27 @@ describe('Zeitdehnen', () => {
     expect(stretch([x], 1)[0]).toEqual(x)
     expect(needsStretch(1.002)).toBe(false)
     expect(needsStretch(0.9)).toBe(true)
+  })
+})
+
+describe('Aufnahme ab beliebiger Stelle (Tempowechsel mitten im Lauf)', () => {
+  const buf = { duration: 10 } as unknown as AudioBuffer
+  const run = { vStart: 0, vEnd: 8, fileStart: 0, secPerBeat: 0.5 }
+  it('ab Abschnittsbeginn: ganzer Puffer', () => {
+    const s = runBufferSlices([{ run, playRate: 1, buffer: buf, offset: 0, duration: 4, delay: 0, raw: false }], 0, 120)
+    expect(s).toHaveLength(1)
+    expect(s[0]).toMatchObject({ atBeat: 0, lead: 0, offset: 0, duration: 4, rate: 1 })
+  })
+  it('mitten im Abschnitt: Versatz im gedehnten Puffer nach neuem Tempo, Tonhöhenrate bleibt', () => {
+    const rate = 2 ** (-1 / 12)
+    const s = runBufferSlices([{ run, playRate: rate, buffer: buf, offset: 0, duration: 6, delay: 0, raw: false }], 4, 80)
+    expect(s[0].atBeat).toBe(4)
+    expect(s[0].offset).toBeCloseTo(3 * rate, 6) // 4 Schläge bei 80 bpm = 3 s gespielt
+    expect(s[0].rate).toBe(rate)
+  })
+  it('vorbei gelaufene Abschnitte entfallen, Vorlauf wird berücksichtigt', () => {
+    expect(runBufferSlices([{ run, playRate: 1, buffer: buf, offset: 0, duration: 4, delay: 0, raw: false }], 8, 120)).toHaveLength(0)
+    const s = runBufferSlices([{ run, playRate: 1, buffer: buf, offset: 0, duration: 3, delay: 1, raw: false }], 1, 120)
+    expect(s[0].lead).toBeCloseTo(0.5, 6)
   })
 })

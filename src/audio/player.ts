@@ -4,7 +4,7 @@ import type { SongData } from '../data/types'
 import { beatsPerBar, beatsToSeconds, buildVoiceNotes, meanMidi, midiToHz, type TNote } from '../music/timeline'
 import type { RunSegment } from '../scoring/analyze'
 import type { PianoNote } from '../music/piano'
-import type { RecRun, RunBuffer } from './recording'
+import { runBufferSlices, type RecRun, type RunBuffer } from './recording'
 import { timbreFor, type Timbre } from './timbres'
 
 export type MetronomeMode = 'off' | 'all' | 'backbeat'
@@ -109,6 +109,8 @@ export interface PlayerState {
   countingIn: boolean
 }
 
+export interface RecPlan { runs: RecRun[]; raw: AudioBuffer; buffers: RunBuffer[]; /** Übungstempo, auf das die Puffer gedehnt sind */ bpm: number }
+
 export class Player {
   readonly ctx: AudioContext
   private master: GainNode
@@ -119,8 +121,7 @@ export class Player {
   private gapKs = new Set<number>()
   /** Halbtöne, um die der Synthesizer nach oben geht (Originaltonart) */
   pitchOffset = 0
-  private recPlan: { runs: RecRun[]; raw: AudioBuffer; buffers: RunBuffer[] } | null = null
-  private recStale = false
+  private recPlan: RecPlan | null = null
   private recSources: AudioBufferSourceNode[] = []
   private channels = new Map<string, VoiceChannel>()
   private song: SongData
@@ -194,8 +195,15 @@ export class Player {
   /** Folgetakte ohne Aufnahme. */
   setGaps(ks: number[]) { this.gapKs = new Set(ks) }
   setPianoVolume(v: number) { this.pianoBus.gain.setTargetAtTime(v, this.ctx.currentTime, 0.015) }
-  /** Aufnahme-Abschnitte (gedehnte Puffer) und der Rohpuffer für spontane Tempowechsel; null = keine Aufnahme. */
-  setRecording(plan: { runs: RecRun[]; raw: AudioBuffer; buffers: RunBuffer[] } | null) { this.recPlan = plan }
+  /** Aufnahme-Abschnitte, gedehnt auf `bpm`; null = keine Aufnahme. Passt `bpm` nicht zum Übungstempo, schweigt die Aufnahme bis zum nächsten Plan. */
+  setRecording(plan: RecPlan | null) { this.recPlan = plan }
+  get hasRecording() { return !!this.recPlan }
+  /** Nach einem neuen Plan (z. B. nach Tempowechsel) die Aufnahme ab der aktuellen Stelle weiterspielen. */
+  resumeRec() {
+    if (!this.playing || !this.recPlan) return
+    this.stopRec()
+    this.scheduleRec(Math.max(this.passStart, this.beatAt(this.ctx.currentTime + 0.05)))
+  }
   private stopRec() {
     const t = this.ctx.currentTime + 0.02
     for (const s of this.recSources) { try { s.stop(t) } catch { /* schon beendet */ } }
@@ -213,23 +221,11 @@ export class Player {
     src.start(when, offset, Math.min(dur, buf.duration - offset))
     this.recSources.push(src)
   }
-  /** Plant die Aufnahme ab dem Liedschlag `fromBeat`: zu Beginn eines Durchgangs mit den vorbereiteten (gedehnten) Puffern, sonst direkt aus der Datei. */
+  /** Plant die Aufnahme ab dem Liedschlag `fromBeat` aus den gedehnten Puffern (Tonhöhe bleibt, auch mitten im Abschnitt). */
   private scheduleRec(fromBeat: number) {
     const plan = this.recPlan
-    if (!plan) return
-    if (!this.recStale && fromBeat <= this.passStart + 1e-6) {
-      for (const rb of plan.buffers) this.startRecSource(rb.buffer, this.ctxAt(rb.run.vStart) + rb.delay, rb.offset, rb.duration, rb.playRate)
-      return
-    }
-    for (const run of plan.runs) {
-      if (run.vEnd <= fromBeat) continue
-      const v = Math.max(run.vStart, fromBeat)
-      const rate = (run.secPerBeat * this._bpm) / 60 // Dateisekunden je gespielter Sekunde (die Tonhöhe ändert sich dabei)
-      let off = run.fileStart + (v - run.vStart) * run.secPerBeat
-      let when = this.ctxAt(v)
-      if (off < 0) { when += -off / rate; off = 0 }
-      this.startRecSource(plan.raw, when, off, (run.vEnd - v) * run.secPerBeat - Math.max(0, off - (run.fileStart + (v - run.vStart) * run.secPerBeat)), rate)
-    }
+    if (!plan || Math.abs(plan.bpm - this._bpm) > 1e-6) return
+    for (const sl of runBufferSlices(plan.buffers, fromBeat, this._bpm)) this.startRecSource(sl.buffer, this.ctxAt(sl.atBeat) + sl.lead, sl.offset, sl.duration, sl.rate)
   }
 
   // --- Mixer ---
@@ -269,7 +265,7 @@ export class Player {
     this.anchor = { ctx: now, beat }
     this.idx = this.events.findIndex((e) => e.beat >= beat - 1e-6)
     if (this.idx < 0) this.idx = this.events.length
-    if (this.recPlan) { this.stopRec(); this.recStale = true; this.scheduleRec(beat) }
+    if (this.recPlan) { this.stopRec(); this.scheduleRec(beat) } // passt der Plan nicht zum neuen Tempo, kommt er per setRecording + resumeRec
     if (counting) { // noch im Einzählen: erstes Segment neu verankern
       const first = this.segments[this.segments.length - 1]
       if (first) { first.ctxStart = this.ctxAt(this.passStart); first.bpm = bpm }
@@ -302,7 +298,6 @@ export class Player {
     this.events = [...ci, ...this.eventsFor(cfg.metronome)]
     this.idx = 0
     this.segments.push({ ctxStart: this.ctxAt(this.passStart), beatStart: this.passStart, beatEnd: this.passEnd, bpm, pass: 0 })
-    this.recStale = false
     this.scheduleRec(this.passStart)
     this.timer = setInterval(() => this.tick(), 25)
     this.tick()

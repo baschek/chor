@@ -145,11 +145,16 @@ export default function NotationView(props: Props) {
         const first = p.k0 + Math.floor((kNow - p.k0) / bars) * bars
         const cursor = Math.max(p.k0 * bpb, Math.min((p.k1 + 1) * bpb, st.startBeat))
         const anchorX = geo.leftW + geo.barPad
+        // rechts nach dem letzten Takt der Zeile abdecken, sonst lugt der nächste Takt hinein
+        const endX = Math.ceil(anchorX + bars * bpb * geo.ppb - geo.barPad) + 2 // Schlussstrich der Zeile bleibt sichtbar
+        const cover = (y: number) => { if (endX < w) { ctx.fillStyle = pal.bg; ctx.fillRect(endX, y, w - endX, geo.height) } }
         draw(ctx, { ...st, startBeat: first * bpb, anchorX, showLesekopf: false, cursorBeat: cursor })
+        cover(0)
         if (first + bars < p.seq.length) { // nächste Zeile schon sichtbar, etwas blasser
           ctx.save()
           ctx.translate(0, geo.height)
           draw(ctx, { ...st, startBeat: (first + bars) * bpb, anchorX, showLesekopf: false, sung: undefined, countIn: null })
+          cover(0)
           ctx.fillStyle = pal.bg; ctx.globalAlpha = 0.45; ctx.fillRect(geo.leftW, 0, w - geo.leftW, geo.height); ctx.globalAlpha = 1
           ctx.restore()
         } else { ctx.fillStyle = pal.bg; ctx.fillRect(0, geo.height, w, geo.height) }
