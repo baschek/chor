@@ -48,7 +48,11 @@ function build(): SongData {
     bars: BARS,
     sections: [{ mark: 'A', bar: 1 }, { mark: 'B', bar: 5 }, { mark: 'C', bar: 9 }, { mark: 'D', bar: 13 }],
     chords: CHORDS.map((symbol, i) => ({ bar: i + 1, beat: 0, symbol })),
-    structure: [{ bar: BARS, kind: 'final-bar' }],
+    // Takte 9–12 mit Wiederholung: 1. Klammer = Takt 12 (mit Wiederholungszeichen), 2. Klammer = Takte 13–16
+    structure: [
+      { bar: 9, kind: 'repeat-start' }, { bar: 12, kind: 'volta', value: '1' }, { bar: 12, kind: 'repeat-end' },
+      { bar: 13, kind: 'volta', value: '2' }, { bar: BARS, kind: 'final-bar' },
+    ],
     notes,
     review_state: 'geprueft',
     check: { errors: [], warnings: [], uncertain: [] },

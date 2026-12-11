@@ -1,6 +1,6 @@
 // Verbindet Zeitachse, Tonhöhen-Frames, Bewertung und Drift-Erkennung für einen Durchlauf (rein, testbar).
 import type { SongData, DriftEntry, PerBarEntry, SessionData } from '../data/types'
-import { beatToBarBeat, beatsToSeconds, buildVoiceNotes, soundingAt, type TNote } from '../music/timeline'
+import { beatToBarBeat, beatsPerBar, beatsToSeconds, buildVoiceNotes, soundingAt, type TNote } from '../music/timeline'
 import { detectDrift, type DriftObservation, type DriftOptions, type DriftResult, type DriftSegment } from './drift'
 import type { VoicedFrame } from './pitch-track'
 import { scoreNote, type NoteScore, type NoteStatus, type ScoreOptions } from './score'
@@ -35,6 +35,9 @@ export interface ScoredNote {
   beat: number
   score: NoteScore
   segment: number
+  /** Folgetakt (Index in der Spielfolge), in dem die Note beginnt, und Beginn in Folge-Schlägen */
+  k: number
+  vStart: number
 }
 export interface Analysis {
   notes: ScoredNote[]
@@ -47,31 +50,47 @@ export interface Analysis {
  * Bewertet alle Noten der eigenen Stimme, die in jedem Segment vollständig abgelaufen sind (Ende ≤ beatEnd).
  * Drift wird je Durchlauf (pass) getrennt erkannt.
  */
-export function analyzeRun(song: SongData, own: string, segments: RunSegment[], frames: VoicedFrame[], so: ScoreOptions = {}, dopts: DriftOptions = {}): Analysis {
+export function analyzeRun(song: SongData, own: string, segments: RunSegment[], frames: VoicedFrame[], so: ScoreOptions = {}, dopts: DriftOptions = {}, seq?: number[]): Analysis {
   const vn = buildVoiceNotes(song)
+  const bpb = beatsPerBar(song.time_signature)
   const mine = (vn[own] ?? []).filter((n) => n.midi !== null && !n.clap)
+  const byBar = new Map<number, TNote[]>()
+  for (const n of mine) { const l = byBar.get(n.bar); if (l) l.push(n); else byBar.set(n.bar, [n]) }
+  const barAt = (k: number): number | undefined => (seq ? seq[k] : k < song.bars ? k + 1 : undefined)
   const scored: ScoredNote[] = []
   const observations: DriftObservation[] = []
   const passes = new Map<number, { obs: DriftObservation[]; global: number[] }>()
 
   segments.forEach((seg, si) => {
-    for (const n of mine) {
-      if (n.start < seg.beatStart - 1e-6 || n.start + n.dur > seg.beatEnd + 1e-6) continue
-      const s = segCtx(seg, n.start)
-      const e = segCtx(seg, n.start + n.dur)
-      const sc = scoreNote(n.midi as number, s, e, sliceFrames(frames, s, e), so)
-      const mid = n.start + n.dur / 2
-      const voices: Record<string, number[]> = {}
-      for (const v of song.voices) if (v.id !== own) { const m = soundingAt(vn[v.id] ?? [], mid); if (m.length) voices[v.id] = m }
-      const bb = { bar: n.bar, beat: n.beat }
-      scored.push({ note: n, ...bb, score: sc, segment: si })
-      const ob: DriftObservation = { index: 0, bar: n.bar, beat: n.beat, startBeat: n.start, dur: n.dur, sungMidi: sc.sungMidi, own: [n.midi as number], voices }
-      observations.push(ob)
-      const p = passes.get(seg.pass) ?? { obs: [], global: [] }
-      ob.index = p.obs.length
-      p.obs.push(ob)
-      p.global.push(observations.length - 1)
-      passes.set(seg.pass, p)
+    const kFirst = Math.max(0, Math.floor(seg.beatStart / bpb + 1e-9))
+    const kLast = Math.ceil(seg.beatEnd / bpb - 1e-9) - 1
+    for (let k = kFirst; k <= kLast; k++) {
+      const bar = barAt(k)
+      const list = bar === undefined ? undefined : byBar.get(bar)
+      if (!list) continue
+      let cont = 1
+      while (k + cont <= kLast && barAt(k + cont) === (bar as number) + cont) cont++
+      const b0 = ((bar as number) - 1) * bpb
+      for (const n of list) {
+        const vStart = k * bpb + (n.start - b0)
+        const vDur = Math.min(n.dur, b0 + cont * bpb - n.start)
+        if (vStart < seg.beatStart - 1e-6 || vStart + vDur > seg.beatEnd + 1e-6) continue
+        const s = segCtx(seg, vStart)
+        const e = segCtx(seg, vStart + vDur)
+        const sc = scoreNote(n.midi as number, s, e, sliceFrames(frames, s, e), so)
+        const mid = n.start + n.dur / 2
+        const voices: Record<string, number[]> = {}
+        for (const v of song.voices) if (v.id !== own) { const m = soundingAt(vn[v.id] ?? [], mid); if (m.length) voices[v.id] = m }
+        const bb = { bar: n.bar, beat: n.beat }
+        scored.push({ note: n, ...bb, score: sc, segment: si, k, vStart })
+        const ob: DriftObservation = { index: 0, bar: n.bar, beat: n.beat, startBeat: vStart, dur: vDur, sungMidi: sc.sungMidi, own: [n.midi as number], voices }
+        observations.push(ob)
+        const p = passes.get(seg.pass) ?? { obs: [], global: [] }
+        ob.index = p.obs.length
+        p.obs.push(ob)
+        p.global.push(observations.length - 1)
+        passes.set(seg.pass, p)
+      }
     }
   })
   const verdicts: DriftResult['verdicts'] = new Array(observations.length)

@@ -1,8 +1,9 @@
 // Wiedergabe: Web Audio mit Vorausplanung (Lookahead-Scheduler), Mixer je Stimme, Metronom, Einzählen, Schleife, Tempowechsel.
 // Wiederholungen aus `structure` werden in v1 ignoriert: das Lied wird linear von Takt 1 bis zum letzten Takt gespielt.
 import type { SongData } from '../data/types'
-import { beatsPerBar, beatsToSeconds, buildVoiceNotes, meanMidi, midiToHz, songLengthBeats, type TNote } from '../music/timeline'
+import { beatsPerBar, beatsToSeconds, buildVoiceNotes, meanMidi, midiToHz, type TNote } from '../music/timeline'
 import type { RunSegment } from '../scoring/analyze'
+import type { RecRun, RunBuffer } from './recording'
 import { timbreFor, type Timbre } from './timbres'
 
 export type MetronomeMode = 'off' | 'all' | 'backbeat'
@@ -17,8 +18,11 @@ export interface PlayEvent {
 }
 
 export interface PlayConfig {
-  fromBar: number
-  toBar: number
+  /** Spielfolge der Fassung (gedruckte Takte in Spielreihenfolge); die Zeitachse des Players läuft in Folgetakten (Index · Takte pro Schlag) */
+  sequence: number[]
+  /** erster und letzter Folge-Index des Übungsbereichs (einschließlich) */
+  k0: number
+  k1: number
   loop: boolean
   countIn: boolean
   metronome: MetronomeMode
@@ -45,6 +49,44 @@ export function buildEvents(song: SongData, voiceNotes: Record<string, TNote[]>,
   void song
   return ev.sort((a, b) => a.beat - b.beat)
 }
+/**
+ * Ereignisse für die Folgetakte k0…k1 der Spielfolge. Die Zeit ist „virtuell“: Folgetakt k beginnt bei k · bpb.
+ * Noten, die über einen Sprung hinaus gebunden wären, werden am Taktende gekappt; springt die Folge in einen Takt, in dem
+ * eine gebundene Note schon klingt, setzt sie dort neu an.
+ */
+export function buildSequenceEvents(voiceNotes: Record<string, TNote[]>, seq: number[], k0: number, k1: number, metronome: MetronomeMode, bpb: number): PlayEvent[] {
+  const ev: PlayEvent[] = []
+  for (let k = k0; k <= k1 && k < seq.length; k++) {
+    const bar = seq[k]
+    const b0 = (bar - 1) * bpb
+    const v0 = k * bpb
+    let cont = 1
+    while (k + cont <= k1 && seq[k + cont] === bar + cont) cont++
+    const maxEnd = b0 + cont * bpb
+    const fresh = k === k0 || seq[k - 1] !== bar - 1
+    for (const [voice, notes] of Object.entries(voiceNotes)) {
+      for (const n of notes) {
+        const inBar = n.start >= b0 - 1e-6 && n.start < b0 + bpb - 1e-6
+        const tail = fresh && n.start < b0 - 1e-6 && n.start + n.dur > b0 + 1e-6
+        if (!inBar && !tail) continue
+        const start = inBar ? n.start : b0
+        const beat = v0 + (start - b0)
+        if (n.clap || n.midi === null) { if (inBar) ev.push({ beat, kind: 'clap', voice }); continue }
+        ev.push({ beat, kind: 'note', voice, dur: Math.min(n.start + n.dur, maxEnd) - start, midi: n.midi })
+      }
+    }
+  }
+  if (metronome !== 'off') {
+    const from = k0 * bpb
+    const to = (k1 + 1) * bpb
+    for (let b = from; b < to - 1e-6; b += 1) {
+      const inBar = ((b % bpb) + bpb) % bpb
+      if (metronome === 'backbeat' && !(Math.round(inBar) % 2 === 1)) continue
+      ev.push({ beat: b, kind: 'click', accent: inBar < 1e-6 })
+    }
+  }
+  return ev.sort((a, b) => a.beat - b.beat)
+}
 export function countInEvents(fromBeat: number, bpb: number): PlayEvent[] {
   const n = Math.max(1, Math.round(bpb))
   return Array.from({ length: n }, (_, i) => ({ beat: fromBeat - n + i, kind: 'click' as const, accent: i === 0 }))
@@ -63,6 +105,11 @@ export interface PlayerState {
 export class Player {
   readonly ctx: AudioContext
   private master: GainNode
+  private synthBus: GainNode
+  private recGain: GainNode
+  private recPlan: { runs: RecRun[]; raw: AudioBuffer; buffers: RunBuffer[] } | null = null
+  private recStale = false
+  private recSources: AudioBufferSourceNode[] = []
   private channels = new Map<string, VoiceChannel>()
   private song: SongData
   private voiceNotes: Record<string, TNote[]>
@@ -74,7 +121,7 @@ export class Player {
   private anchor = { ctx: 0, beat: 0 }
   private passEnd = 0
   private passStart = 0
-  private cfg: PlayConfig = { fromBar: 1, toBar: 1, loop: false, countIn: false, metronome: 'off' }
+  private cfg: PlayConfig = { sequence: [1], k0: 0, k1: 0, loop: false, countIn: false, metronome: 'off' }
   private _bpm = 100
   private pass = 0
   segments: RunSegment[] = []
@@ -93,6 +140,11 @@ export class Player {
     this.master = ctx.createGain()
     this.master.gain.value = 0.8
     this.master.connect(comp).connect(ctx.destination)
+    this.synthBus = ctx.createGain()
+    this.synthBus.connect(this.master)
+    this.recGain = ctx.createGain()
+    this.recGain.gain.value = 0
+    this.recGain.connect(this.master)
     this.buildChannels()
   }
 
@@ -107,10 +159,54 @@ export class Player {
       const wave = this.ctx.createPeriodicWave(real, imag)
       const gain = this.ctx.createGain()
       const pan = this.ctx.createStereoPanner()
-      gain.connect(pan).connect(this.master)
+      gain.connect(pan).connect(this.synthBus)
       this.channels.set(v.id, { gain, pan, timbre, wave, vol: 0.7, mute: false, solo: false, panValue: 0 })
     }
     this.applyGains()
+  }
+
+  // --- Eigene Aufnahme als Hintergrund ---
+  /** Lautstärke von Synthesizer und Aufnahme (0 = aus); Klick und Metronom laufen unabhängig davon. */
+  setSources(synth: number, rec: number) {
+    this.synthBus.gain.setTargetAtTime(synth, this.ctx.currentTime, 0.015)
+    this.recGain.gain.setTargetAtTime(rec, this.ctx.currentTime, 0.015)
+  }
+  /** Aufnahme-Abschnitte (gedehnte Puffer) und der Rohpuffer für spontane Tempowechsel; null = keine Aufnahme. */
+  setRecording(plan: { runs: RecRun[]; raw: AudioBuffer; buffers: RunBuffer[] } | null) { this.recPlan = plan }
+  private stopRec() {
+    const t = this.ctx.currentTime + 0.02
+    for (const s of this.recSources) { try { s.stop(t) } catch { /* schon beendet */ } }
+    this.recSources = []
+  }
+  private startRecSource(buf: AudioBuffer, when: number, offset: number, dur: number, rate: number) {
+    const now = this.ctx.currentTime
+    if (when < now) { const skip = (now - when) * rate; offset += skip; dur -= skip; when = now }
+    if (dur <= 0.01 || offset >= buf.duration) return
+    const src = this.ctx.createBufferSource()
+    src.buffer = buf
+    src.playbackRate.value = rate
+    src.connect(this.recGain)
+    src.onended = () => { this.recSources = this.recSources.filter((x) => x !== src); src.disconnect() }
+    src.start(when, offset, Math.min(dur, buf.duration - offset))
+    this.recSources.push(src)
+  }
+  /** Plant die Aufnahme ab dem Liedschlag `fromBeat`: zu Beginn eines Durchgangs mit den vorbereiteten (gedehnten) Puffern, sonst direkt aus der Datei. */
+  private scheduleRec(fromBeat: number) {
+    const plan = this.recPlan
+    if (!plan) return
+    if (!this.recStale && fromBeat <= this.passStart + 1e-6) {
+      for (const rb of plan.buffers) this.startRecSource(rb.buffer, this.ctxAt(rb.run.vStart) + rb.delay, rb.offset, rb.duration, 1)
+      return
+    }
+    for (const run of plan.runs) {
+      if (run.vEnd <= fromBeat) continue
+      const v = Math.max(run.vStart, fromBeat)
+      const rate = (run.secPerBeat * this._bpm) / 60 // Dateisekunden je gespielter Sekunde (die Tonhöhe ändert sich dabei)
+      let off = run.fileStart + (v - run.vStart) * run.secPerBeat
+      let when = this.ctxAt(v)
+      if (off < 0) { when += -off / rate; off = 0 }
+      this.startRecSource(plan.raw, when, off, (run.vEnd - v) * run.secPerBeat - Math.max(0, off - (run.fileStart + (v - run.vStart) * run.secPerBeat)), rate)
+    }
   }
 
   // --- Mixer ---
@@ -150,6 +246,7 @@ export class Player {
     this.anchor = { ctx: now, beat }
     this.idx = this.events.findIndex((e) => e.beat >= beat - 1e-6)
     if (this.idx < 0) this.idx = this.events.length
+    if (this.recPlan) { this.stopRec(); this.recStale = true; this.scheduleRec(beat) }
     if (counting) { // noch im Einzählen: erstes Segment neu verankern
       const first = this.segments[this.segments.length - 1]
       if (first) { first.ctxStart = this.ctxAt(this.passStart); first.bpm = bpm }
@@ -169,10 +266,8 @@ export class Player {
     void this.ctx.resume()
     this.cfg = cfg
     this._bpm = bpm
-    this.passStart = (cfg.fromBar - 1) * this.bpb
-    this.passEnd = cfg.toBar * this.bpb
-    const end = songLengthBeats(this.song)
-    this.passEnd = Math.min(this.passEnd, end)
+    this.passStart = cfg.k0 * this.bpb
+    this.passEnd = (Math.min(cfg.k1, cfg.sequence.length - 1) + 1) * this.bpb
     this.pass = 0
     this.segments = []
     this.playing = true
@@ -181,9 +276,11 @@ export class Player {
     this.countingIn = ci.length > 0
     const first = ci.length ? this.passStart - ci.length : this.passStart
     this.anchor = { ctx: t0, beat: first }
-    this.events = [...ci, ...buildEvents(this.song, this.voiceNotes, this.passStart, this.passEnd, cfg.metronome, this.bpb)]
+    this.events = [...ci, ...this.eventsFor(cfg.metronome)]
     this.idx = 0
     this.segments.push({ ctxStart: this.ctxAt(this.passStart), beatStart: this.passStart, beatEnd: this.passEnd, bpm, pass: 0 })
+    this.recStale = false
+    this.scheduleRec(this.passStart)
     this.timer = setInterval(() => this.tick(), 25)
     this.tick()
   }
@@ -195,6 +292,7 @@ export class Player {
       this.closeSegment(Math.min(this.passEnd, Math.max(this.passStart, this.currentBeat)))
       this.cancelFuture(this.ctx.currentTime, true)
     }
+    this.stopRec()
     this.playing = false
     this.countingIn = false
     if (notify) this.onEnd?.()
@@ -207,10 +305,15 @@ export class Player {
     const now = this.ctx.currentTime + 0.04
     const beat = this.beatAt(now)
     this.cancelFuture(now)
-    this.events = buildEvents(this.song, this.voiceNotes, this.passStart, this.passEnd, mode, this.bpb)
+    this.events = this.eventsFor(mode)
     this.idx = this.events.findIndex((e) => e.beat >= beat - 1e-6)
     if (this.idx < 0) this.idx = this.events.length
     // Töne, die gerade klingen, bleiben; ab jetzt neu geplante Töne ersetzen die abgebrochenen
+  }
+
+  private eventsFor(metronome: MetronomeMode): PlayEvent[] {
+    const c = this.cfg
+    return buildSequenceEvents(this.voiceNotes, c.sequence, c.k0, c.k1, metronome, this.bpb)
   }
 
   private cancelFuture(from: number, all = false) {
@@ -234,8 +337,9 @@ export class Player {
       if (this.cfg.loop) {
         this.pass++
         this.anchor = { ctx: endCtx, beat: this.passStart }
-        this.events = buildEvents(this.song, this.voiceNotes, this.passStart, this.passEnd, this.cfg.metronome, this.bpb)
+        this.events = this.eventsFor(this.cfg.metronome)
         this.idx = 0
+        this.scheduleRec(this.passStart)
         this.segments.push({ ctxStart: endCtx, beatStart: this.passStart, beatEnd: this.passEnd, bpm: this._bpm, pass: this.pass })
       } else {
         if (now >= endCtx + 0.1) this.stop()
@@ -309,5 +413,7 @@ export class Player {
     this.stop(false)
     for (const c of this.channels.values()) { c.gain.disconnect(); c.pan.disconnect() }
     this.master.disconnect()
+    this.synthBus.disconnect()
+    this.recGain.disconnect()
   }
 }

@@ -1,0 +1,454 @@
+// Zeichnet das Notenband (Canvas 2D) aus einem SongLayout. SMuFL-Glyphen aus Bravura, Linien und Flächen selbst.
+// Das Band ist zeitlinear: x = anchorX + (Schlag − startBeat) · ppb. Gezeichnet wird nur, was im Fenster liegt.
+import type { SongData } from '../data/types'
+import { beatX, visibleItems, type NoteItem, type RestItem, type SongLayout, type VoiceLayout } from './layout'
+import { FONT, G, glyph, timeSigDigits, W } from './smufl'
+import { keyAlterations, keySigPosition } from './pitch'
+
+export interface Palette {
+  bg: string; ink: string; grey: string; line: string; faint: string; hit: string; octave: string; drift: string; tint: string
+}
+export function readPalette(el: HTMLElement): Palette {
+  const s = getComputedStyle(el)
+  const g = (n: string, d: string) => s.getPropertyValue(n).trim() || d
+  return {
+    bg: g('--bg', '#F3F3EF'), ink: g('--ink', '#101010'), grey: g('--grey', '#66665F'), line: g('--line', '#CFCFC6'), faint: g('--faint', '#C2C2BA'),
+    hit: g('--hit', '#1F4FE0'), octave: g('--oct', '#F5C400'), drift: g('--drift', '#FF5A1F'), tint: g('--tint', 'rgba(16,16,16,0.05)'),
+  }
+}
+
+export type ResultStatus = 'hit' | 'octave' | 'wrong' | 'missed'
+export interface ResultMark { status: ResultStatus; sungMidi: number | null }
+
+export interface Row { id: string; own: boolean; sp: number; top: number; height: number; staffTop: number; staffBottom: number; markY: number; layout: VoiceLayout }
+export interface Geometry {
+  width: number; height: number; leftW: number; header: number; compact: boolean; spOwn: number; spOther: number; barPad: number; ppb: number; rows: Row[]
+}
+
+export interface GeometryOpts { showOthers: boolean; /** feste Taktzahl im Fenster (statische Ansicht) */ fitBars?: number; ownHeightScale?: number }
+
+export function computeGeometry(layout: SongLayout, ownId: string, width: number, o: GeometryOpts): Geometry {
+  const compact = width < 760
+  const spOwn = compact ? 10 : 14
+  const spOther = compact ? 4 : 5.5
+  const barPad = Math.round(spOwn * 1.4)
+  const sigs = Math.abs(layout.fifths)
+  const leftW = Math.round((compact ? 56 : 72) + (3.2 + 1.05 * sigs + 2.4) * spOwn)
+  const header = compact ? 38 : 44
+  const rows: Row[] = []
+  let y = header
+  for (const v of layout.voices) {
+    const own = v.id === ownId
+    if (!own && !o.showOthers) continue
+    const sp = own ? spOwn : spOther
+    const top = y
+    const pad = own ? 2.4 * sp : 3.2 * sp
+    const staffTop = top + pad
+    const staffBottom = staffTop + 4 * sp
+    const height = own ? pad + 4 * sp + 2.2 * sp + 22 : pad * 2 + 4 * sp
+    rows.push({ id: v.id, own, sp, top, height, staffTop, staffBottom, markY: staffBottom + 1.6 * sp, layout: v })
+    y += height
+  }
+  const bpb = layout.bpb
+  const ppb = o.fitBars ? Math.max(14, (width - leftW - barPad - 24) / (o.fitBars * bpb)) : Math.max(34, Math.min(84, (width - leftW) / (bpb * 4.6)))
+  return { width, height: Math.ceil(y + 6), leftW, header, compact, spOwn, spOther, barPad, ppb, rows }
+}
+
+export interface DrawState {
+  geo: Geometry
+  pal: Palette
+  layout: SongLayout
+  song: SongData
+  startBeat: number
+  anchorX: number
+  showLesekopf: boolean
+  /** Bereich (Schläge), außerhalb dunkler */
+  range?: { from: number; to: number }
+  results?: Map<string, ResultMark>
+  drifts?: { beat: number; label: string }[]
+  /** Hervorhebung (Liedprüfung): Takte [from, to] einer Stimme */
+  mark?: { fromBeat: number; toBeat: number; voice: string; label?: string }
+  sung?: { beat: number; midi: number }[]
+  countIn?: string | null
+  hatch?: CanvasPattern | null
+  /** Zahl der Wiederholung für Beschriftung */
+  pageLabel?: string
+}
+
+export function makeHatch(ctx: CanvasRenderingContext2D, pal: Palette): CanvasPattern | null {
+  const c = document.createElement('canvas')
+  c.width = 8; c.height = 8
+  const g = c.getContext('2d')
+  if (!g) return null
+  g.fillStyle = pal.drift; g.fillRect(0, 0, 8, 8)
+  g.strokeStyle = pal.ink; g.lineWidth = 2.2
+  g.beginPath(); g.moveTo(-2, 10); g.lineTo(10, -2); g.moveTo(-2, 2); g.lineTo(2, -2); g.moveTo(6, 10); g.lineTo(10, 6); g.stroke()
+  return ctx.createPattern(c, 'repeat')
+}
+
+const font = (sp: number) => `${4 * sp}px ${FONT}, serif`
+const SANS = "'Archivo Variable', 'Helvetica Neue', Arial, sans-serif"
+const MONO = "'Martian Mono', ui-monospace, monospace"
+
+function staffLines(ctx: CanvasRenderingContext2D, row: Row, x0: number, x1: number, color: string) {
+  ctx.strokeStyle = color
+  ctx.lineWidth = Math.max(0.8, W.staffLine * row.sp)
+  ctx.beginPath()
+  for (let i = 0; i < 5; i++) { const y = Math.round(row.staffBottom - i * row.sp) + 0.5; ctx.moveTo(x0, y); ctx.lineTo(x1, y) }
+  ctx.stroke()
+}
+
+/** Schlüssel, Vorzeichen, Taktart einer Zeile (feste Spalte links). */
+function drawClefArea(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, x: number) {
+  const { pal, layout } = st
+  const sp = row.sp
+  const color = row.own ? pal.ink : pal.grey
+  ctx.fillStyle = color
+  ctx.font = font(sp)
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'left'
+  const clef = row.layout.clef
+  ctx.fillText(glyph(clef.glyph), x, row.staffBottom - clef.line * sp)
+  x += 3.0 * sp
+  // Vorzeichen der Tonart
+  const f = layout.fifths
+  if (f !== 0) {
+    const alt = keyAlterations(f)
+    for (let i = 0; i < Math.abs(f); i++) {
+      const pos = keySigPosition(f, i, clef.id)
+      const letter = (f > 0 ? [3, 0, 4, 1, 5, 2, 6] : [6, 2, 5, 1, 4, 0, 3])[i]
+      ctx.fillText(glyph(alt[letter] > 0 ? G.accidentalSharp : G.accidentalFlat), x, row.staffBottom - (pos * sp) / 2)
+      x += (f > 0 ? 1.0 : 0.9) * sp + 0.15 * sp
+    }
+    x += 0.6 * sp
+  }
+  // Taktart
+  ctx.fillText(timeSigDigits(layout.timeNum), x, row.staffTop + 2 * sp)
+  ctx.fillText(timeSigDigits(layout.timeDen), x, row.staffTop + 4 * sp)
+}
+
+function drawLedgers(ctx: CanvasRenderingContext2D, row: Row, x: number, w: number, pos: number) {
+  const sp = row.sp
+  ctx.lineWidth = Math.max(1, W.ledgerLine * sp)
+  ctx.beginPath()
+  const ext = 0.4 * sp
+  for (let p = -2; p >= pos - 0.01; p -= 2) { const y = Math.round(row.staffBottom - (p * sp) / 2) + 0.5; ctx.moveTo(x - ext, y); ctx.lineTo(x + w + ext, y) }
+  for (let p = 10; p <= pos + 0.01; p += 2) { const y = Math.round(row.staffBottom - (p * sp) / 2) + 0.5; ctx.moveTo(x - ext, y); ctx.lineTo(x + w + ext, y) }
+  ctx.stroke()
+}
+
+const headW = (n: NoteItem) => (n.piece.value === 'whole' ? W.noteheadWhole : W.noteheadBlack)
+
+function drawNote(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, n: NoteItem, color: string, outline: string | null) {
+  const sp = row.sp
+  const x = beatX(n.start, st.startBeat, st.anchorX, st.geo.ppb)
+  const y = row.staffBottom - (n.pos * sp) / 2
+  ctx.fillStyle = color
+  ctx.strokeStyle = color
+  ctx.font = font(sp)
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'left'
+  const hw = headW(n) * sp
+  if (n.pos <= -2 || n.pos >= 10) drawLedgers(ctx, row, x, hw, n.pos)
+  ctx.fillStyle = color
+  const cp = n.clap ? G.noteheadXBlack : n.piece.value === 'whole' ? G.noteheadWhole : n.piece.value === 'half' ? G.noteheadHalf : G.noteheadBlack
+  ctx.fillText(glyph(cp), x, y)
+  if (outline) { ctx.strokeStyle = outline; ctx.lineWidth = 1; ctx.strokeText(glyph(cp), x, y) }
+  if (n.accidental !== null) {
+    const a = n.accidental > 0 ? G.accidentalSharp : n.accidental < 0 ? G.accidentalFlat : G.accidentalNatural
+    const aw = n.accidental > 0 ? W.accidentalSharp : n.accidental < 0 ? W.accidentalFlat : W.accidentalNatural
+    ctx.fillStyle = color
+    ctx.fillText(glyph(a), x - (aw + 0.25) * sp, y)
+  }
+  if (n.piece.dots) {
+    const dy = n.pos % 2 === 0 ? y - sp / 2 : y
+    ctx.fillText(glyph(G.augmentationDot), x + hw + 0.3 * sp, dy)
+  }
+  if (n.piece.value !== 'whole') {
+    const len = 3.5 * sp
+    const sx = n.stemUp ? x + hw - (W.stem * sp) / 2 : x + (W.stem * sp) / 2
+    // Hälse enden mindestens an der mittleren Linie
+    const mid = row.staffBottom - 2 * sp
+    let y2 = n.stemUp ? y - len : y + len
+    if (n.stemUp && y2 > mid) y2 = mid
+    if (!n.stemUp && y2 < mid) y2 = mid
+    ctx.strokeStyle = color
+    ctx.lineWidth = Math.max(1, W.stem * sp)
+    ctx.beginPath(); ctx.moveTo(sx, y); ctx.lineTo(sx, y2); ctx.stroke()
+    const flags = n.piece.value === 'eighth' ? 1 : n.piece.value === 'sixteenth' ? 2 : 0
+    if (flags) {
+      const cpf = flags === 1 ? (n.stemUp ? G.flag8thUp : G.flag8thDown) : n.stemUp ? G.flag16thUp : G.flag16thDown
+      ctx.fillStyle = color
+      ctx.fillText(glyph(cpf), sx - (W.stem * sp) / 2, y2)
+    }
+  }
+  if (n.fermata) {
+    ctx.fillStyle = color
+    ctx.fillText(glyph(G.fermataAbove), x + hw / 2 - 0.6 * sp, row.staffTop - 0.8 * sp)
+  }
+}
+
+function drawTie(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, n: NoteItem, color: string) {
+  const sp = row.sp
+  const ppb = st.geo.ppb
+  const x0 = beatX(n.start, st.startBeat, st.anchorX, ppb) + headW(n) * sp * 0.7
+  const x1 = beatX(n.start + n.dur, st.startBeat, st.anchorX, ppb) + 0.35 * sp
+  if (x1 - x0 < 3) return
+  const y = row.staffBottom - (n.pos * sp) / 2
+  const dir = n.stemUp ? 1 : -1 // Bogen auf der Seite gegenüber dem Hals
+  const y0 = y + dir * 0.75 * sp
+  const depth = Math.min(0.9 * sp, (x1 - x0) * 0.18) * dir
+  ctx.strokeStyle = color
+  ctx.lineWidth = Math.max(1, 0.14 * sp)
+  ctx.beginPath()
+  ctx.moveTo(x0, y0)
+  ctx.bezierCurveTo(x0 + (x1 - x0) * 0.25, y0 + depth, x0 + (x1 - x0) * 0.75, y0 + depth, x1, y0)
+  ctx.stroke()
+}
+
+function drawRest(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, r: RestItem, color: string) {
+  const sp = row.sp
+  const ppb = st.geo.ppb
+  let x = beatX(r.start, st.startBeat, st.anchorX, ppb)
+  ctx.fillStyle = color
+  ctx.font = font(sp)
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'left'
+  let cp: number
+  let y = row.staffBottom - 2 * sp
+  if (r.wholeBar || r.piece.value === 'whole') { cp = G.restWhole; y = row.staffBottom - 3 * sp; if (r.wholeBar) x += (r.dur * ppb) / 2 - 0.85 * sp - st.geo.barPad / 2 }
+  else if (r.piece.value === 'half') cp = G.restHalf
+  else if (r.piece.value === 'quarter') cp = G.restQuarter
+  else if (r.piece.value === 'eighth') cp = G.rest8th
+  else cp = G.rest16th
+  ctx.fillText(glyph(cp), x, y)
+}
+
+/** Position einer Tonhöhe auf der Linie (gleitend, für die gesungene Linie). */
+function contY(row: Row, midi: number): number {
+  const written = midi - 12 * row.layout.shift
+  const step = ((written - 60) * 7) / 12 + 28
+  return row.staffBottom - ((step - row.layout.clef.bottomStep) * row.sp) / 2
+}
+
+export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
+  const { geo, pal, layout } = st
+  const ppb = geo.ppb
+  const W_ = geo.width
+  const H = geo.height
+  const bpb = layout.bpb
+  ctx.clearRect(0, 0, W_, H)
+  ctx.fillStyle = pal.bg
+  ctx.fillRect(0, 0, W_, H)
+  const own = geo.rows.find((r) => r.own)
+  if (own) { ctx.fillStyle = pal.tint; ctx.fillRect(0, own.top, W_, own.height) }
+
+  const fromBeat = st.startBeat - (st.anchorX - geo.leftW) / ppb - 1
+  const toBeat = st.startBeat + (W_ - st.anchorX) / ppb + 1
+  const X = (b: number) => beatX(b, st.startBeat, st.anchorX, ppb)
+
+  // ---- Inhalt rechts der festen Spalte ----
+  ctx.save()
+  ctx.beginPath(); ctx.rect(geo.leftW, 0, W_ - geo.leftW, H); ctx.clip()
+
+  // Markierung der Liedprüfung
+  if (st.mark) {
+    const x0 = X(st.mark.fromBeat) - geo.barPad
+    const x1 = X(st.mark.toBeat) - geo.barPad
+    ctx.fillStyle = pal.drift
+    ctx.globalAlpha = 0.18
+    ctx.fillRect(x0, geo.header - 6, x1 - x0, H - geo.header + 6)
+    ctx.globalAlpha = 1
+    ctx.fillStyle = pal.drift
+    ctx.fillRect(x0, geo.header - 8, x1 - x0, 3)
+  }
+
+  for (const row of geo.rows) {
+    const mute = row.own ? pal.ink : pal.grey
+    staffLines(ctx, row, geo.leftW, W_, row.own ? pal.ink : pal.faint)
+    // Taktstriche
+    ctx.strokeStyle = row.own ? pal.ink : pal.grey
+    ctx.lineWidth = row.own ? 1.1 : 0.8
+    ctx.beginPath()
+    for (let bar = Math.max(1, Math.floor(fromBeat / bpb)); bar <= Math.min(layout.bars + 1, Math.ceil(toBeat / bpb) + 1); bar++) {
+      const x = Math.round(X((bar - 1) * bpb) - geo.barPad) + 0.5
+      ctx.moveTo(x, row.staffTop); ctx.lineTo(x, row.staffBottom)
+    }
+    ctx.stroke()
+    if (toBeat >= layout.bars * bpb) { // Schlussstrich
+      const x = Math.round(X(layout.bars * bpb) - geo.barPad)
+      ctx.fillStyle = mute
+      ctx.fillRect(x - 3, row.staffTop, 3, row.staffBottom - row.staffTop)
+    }
+    // Ergebnisse unter/hinter den eigenen Noten
+    const notes = visibleItems(row.layout.notes, fromBeat, toBeat, 4)
+    if (row.own && st.results) {
+      for (const n of notes) {
+        if (n.midi === null || !n.scoreKey) continue
+        const res = st.results.get(n.scoreKey)
+        if (!res) continue
+        // nur das erste Stück einer gebundenen Note markieren; Folgestücke verlängern den Balken unten nicht (gleiche Dauer wie der Treffer)
+        const first = notes.find((m) => m.scoreKey === n.scoreKey && m.start <= n.start)
+        void first
+        const x0 = X(n.start)
+        const w = Math.max(6, n.dur * ppb - 3)
+        const col = res.status === 'hit' ? pal.hit : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
+        if (res.status !== 'missed') {
+          ctx.globalAlpha = 0.2; ctx.fillStyle = col
+          ctx.fillRect(x0 - 3, row.staffTop - 0.9 * row.sp, w + 3, 4 * row.sp + 1.8 * row.sp)
+          ctx.globalAlpha = 1
+        }
+        const by = row.markY
+        const bh = Math.max(8, 0.85 * row.sp)
+        if (res.status === 'hit') { ctx.fillStyle = pal.hit; ctx.fillRect(x0, by, w, bh) }
+        else if (res.status === 'octave') {
+          ctx.fillStyle = pal.octave; ctx.fillRect(x0, by, w, bh)
+          ctx.strokeStyle = pal.ink; ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, by + 0.5, w - 1, bh - 1)
+          if (w >= 16) { ctx.fillStyle = pal.ink; ctx.font = `600 ${Math.round(bh * 0.8)}px ${MONO}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'center'; ctx.fillText('8', x0 + w / 2, by + bh / 2 + 0.5) }
+        } else if (res.status === 'wrong') {
+          ctx.fillStyle = st.hatch ?? pal.drift; ctx.fillRect(x0, by, w, bh)
+          ctx.strokeStyle = pal.ink; ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, by + 0.5, w - 1, bh - 1)
+        } else {
+          ctx.strokeStyle = pal.grey; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]); ctx.strokeRect(x0 + 0.75, by + 0.75, w - 1.5, bh - 1.5); ctx.setLineDash([])
+        }
+        if (res.status === 'wrong' && res.sungMidi !== null) { // gesungener Ton als Raute auf der Linie
+          const sy = contY(row, res.sungMidi)
+          const cx = x0 + 0.6 * row.sp
+          ctx.fillStyle = pal.drift; ctx.strokeStyle = pal.ink; ctx.lineWidth = 1
+          ctx.beginPath(); ctx.moveTo(cx, sy - 4); ctx.lineTo(cx + 4, sy); ctx.lineTo(cx, sy + 4); ctx.lineTo(cx - 4, sy); ctx.closePath(); ctx.fill(); ctx.stroke()
+        }
+      }
+    }
+    // Pausen
+    for (const r of visibleItems(row.layout.rests, fromBeat, toBeat, 4)) drawRest(ctx, st, row, r, mute)
+    // Noten
+    for (const n of notes) {
+      let color = mute
+      let outline: string | null = null
+      const res = row.own && n.scoreKey ? st.results?.get(n.scoreKey) : undefined
+      if (res) {
+        color = res.status === 'hit' ? pal.hit : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
+        if (res.status === 'octave' || res.status === 'wrong') outline = pal.ink
+      }
+      drawNote(ctx, st, row, n, color, outline)
+      if (n.tieNext) drawTie(ctx, st, row, n, color)
+      if (n.uncertain && row.own) {
+        ctx.fillStyle = pal.drift; ctx.font = `700 ${Math.round(row.sp * 1.1)}px ${SANS}`; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'
+        ctx.fillText('?', X(n.start) + 1.4 * row.sp, row.staffTop - 0.6 * row.sp)
+      }
+    }
+  }
+
+  // Kopf: Taktzahlen, Studierbuchstaben, Akkorde
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'left'
+  const firstBar = Math.max(1, Math.floor(fromBeat / bpb))
+  const lastBar = Math.min(layout.bars, Math.ceil(toBeat / bpb))
+  for (let bar = firstBar; bar <= lastBar; bar++) {
+    const x = X((bar - 1) * bpb) - geo.barPad + 5
+    const sec = st.song.sections?.find((s) => s.bar === bar)
+    let tx = x
+    ctx.font = `500 ${geo.compact ? 11 : 12}px ${MONO}`
+    ctx.fillStyle = pal.grey
+    if (sec) {
+      ctx.font = `700 ${geo.compact ? 11 : 13}px ${SANS}`
+      const tw = ctx.measureText(sec.mark).width + 8
+      ctx.fillStyle = pal.ink; ctx.fillRect(x, 4, tw, 17)
+      ctx.fillStyle = pal.bg; ctx.fillText(sec.mark, x + 4, 17)
+      tx = x + tw + 5
+      ctx.font = `500 ${geo.compact ? 11 : 12}px ${MONO}`; ctx.fillStyle = pal.grey
+    }
+    ctx.fillText(String(bar), tx, 17)
+  }
+  ctx.font = `600 ${geo.compact ? 12 : 13}px ${SANS}`
+  ctx.fillStyle = pal.ink
+  for (const c of st.song.chords ?? []) {
+    const b = (c.bar - 1) * bpb + c.beat
+    if (b < fromBeat || b > toBeat) continue
+    ctx.fillText(c.symbol, X(b) + (c.beat === 0 ? -geo.barPad + 5 : 0), geo.header - 8)
+  }
+
+  // gesungene Linie
+  if (own && st.sung && st.sung.length) {
+    ctx.strokeStyle = pal.ink; ctx.lineWidth = 2; ctx.lineJoin = 'round'
+    ctx.beginPath()
+    let pen = false
+    let prev = -1
+    for (const p of st.sung) {
+      const x = X(p.beat)
+      if (x < geo.leftW - 4 || x > W_ + 4) { pen = false; continue }
+      const y = contY(own, p.midi)
+      if (!pen || p.beat - prev > 0.5) ctx.moveTo(x, y); else ctx.lineTo(x, y)
+      pen = true; prev = p.beat
+    }
+    ctx.stroke()
+  }
+
+  // Abdriften: Name der Stimme an der Note
+  if (own && st.drifts) {
+    for (const d of st.drifts) {
+      const x = X(d.beat)
+      ctx.font = `700 ${geo.compact ? 12 : 14}px ${SANS}`
+      const tw = ctx.measureText(d.label).width + 12
+      const y = own.staffTop - 1.9 * own.sp - 18
+      ctx.fillStyle = pal.drift; ctx.fillRect(x, y, tw, 20)
+      ctx.fillStyle = '#101010'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillText(d.label, x + 6, y + 10.5)
+      ctx.textBaseline = 'alphabetic'
+    }
+  }
+
+  // außerhalb des Übungsbereichs abdunkeln
+  if (st.range) {
+    ctx.fillStyle = pal.bg
+    ctx.globalAlpha = 0.62
+    const a = X(st.range.from) - geo.barPad
+    const b = X(st.range.to) - geo.barPad
+    if (a > geo.leftW) ctx.fillRect(geo.leftW, geo.header - 4, a - geo.leftW, H)
+    if (b < W_) ctx.fillRect(b, geo.header - 4, W_ - b, H)
+    ctx.globalAlpha = 1
+  }
+  // Zukunft rechts vom Lesekopf etwas blasser
+  if (st.showLesekopf) {
+    ctx.fillStyle = pal.bg
+    ctx.globalAlpha = 0.5
+    ctx.fillRect(st.anchorX, geo.header - 4, W_ - st.anchorX, H)
+    ctx.globalAlpha = 1
+  }
+  ctx.restore()
+
+  // ---- feste Spalte ----
+  ctx.fillStyle = pal.bg
+  ctx.fillRect(0, 0, geo.leftW, H)
+  if (own) { ctx.fillStyle = pal.tint; ctx.fillRect(0, own.top, geo.leftW, own.height) }
+  for (const row of geo.rows) {
+    const x = geo.compact ? 56 : 72
+    staffLines(ctx, row, x - 6, geo.leftW, row.own ? pal.ink : pal.faint)
+    ctx.fillStyle = row.own ? pal.ink : pal.grey
+    ctx.strokeStyle = row.own ? pal.ink : pal.grey
+    ctx.lineWidth = 1
+    ctx.beginPath(); const lx = Math.round(x - 6) + 0.5; ctx.moveTo(lx, row.staffTop); ctx.lineTo(lx, row.staffBottom); ctx.stroke()
+    drawClefArea(ctx, st, row, x)
+    ctx.textBaseline = 'middle'; ctx.textAlign = 'left'
+    ctx.font = row.own ? `700 ${geo.compact ? 14 : 17}px ${SANS}` : `500 ${geo.compact ? 11 : 12}px ${SANS}`
+    ctx.fillText(row.layout.name, 12, row.staffTop + 2 * row.sp, x - 18)
+    ctx.textBaseline = 'alphabetic'
+  }
+  if (own) { ctx.fillStyle = pal.ink; ctx.fillRect(0, own.top, 6, own.height) }
+
+  // ---- Lesekopf ----
+  if (st.showLesekopf) {
+    ctx.fillStyle = pal.ink
+    ctx.fillRect(st.anchorX - 2, 26, 4, H - 26)
+    ctx.font = `700 13px ${SANS}`
+    const label = 'Jetzt'
+    const tw = ctx.measureText(label).width + 16
+    ctx.fillRect(st.anchorX - tw / 2, 2, tw, 22)
+    ctx.fillStyle = pal.bg; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
+    ctx.fillText(label, st.anchorX, 13.5)
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'
+    if (st.countIn && own) {
+      ctx.fillStyle = pal.ink; ctx.font = `600 ${geo.compact ? 18 : 26}px ${SANS}`
+      ctx.fillText(st.countIn, st.anchorX + 14, own.staffTop + 2.4 * own.sp)
+    }
+  }
+}

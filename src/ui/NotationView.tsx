@@ -1,0 +1,143 @@
+// Notenband als Canvas. Live (Üben): läuft am festen Lesekopf vorbei, liest die Position direkt aus dem Player (kein React-Rendern).
+// Statisch (Auswertung, Liedprüfung): festes Taktfenster mit Ergebnissen oder Markierung.
+import { useEffect, useRef, useState } from 'react'
+import type { FeedbackMode, SongData } from '../data/types'
+import { layoutFor } from '../notation/layout'
+import { computeGeometry, draw, makeHatch, readPalette, type DrawState, type Palette, type ResultMark } from '../notation/render'
+import { practice } from '../session/practice'
+import { segBeat, segCtx, type ScoredNote } from '../scoring/analyze'
+
+function resultMap(notes: ScoredNote[] | undefined | null): Map<string, ResultMark> {
+  const m = new Map<string, ResultMark>()
+  for (const s of notes ?? []) m.set(`${s.note.start}|${s.note.midi}`, { status: s.score.status, sungMidi: s.score.sungMidi }) // bei Schleifen gewinnt der letzte Durchlauf
+  return m
+}
+
+export interface LiveProps {
+  mode: 'live'
+  fromBar: number
+  toBar: number
+  running: boolean
+  feedback: FeedbackMode
+}
+export interface StaticProps {
+  mode: 'static'
+  /** erster sichtbarer Takt und Zahl der Takte im Fenster */
+  fromBar: number
+  bars: number
+  results?: ScoredNote[] | null
+  drifts?: { bar: number; beat: number; label: string }[]
+  mark?: { fromBar: number; toBar: number; voice: string }
+  /** Übungsbereich (Takte), außerhalb abgedunkelt */
+  range?: { fromBar: number; toBar: number }
+}
+type Props = (LiveProps | StaticProps) & { song: SongData; own: string; showOthers: boolean; label: string }
+
+const FONTS = ['20px Bravura', "600 14px 'Archivo Variable'", "500 12px 'Martian Mono'"]
+
+export default function NotationView(props: Props) {
+  const wrap = useRef<HTMLDivElement>(null)
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const propsRef = useRef(props)
+  const [fontsOk, setFontsOk] = useState(false)
+  const dirty = useRef(true)
+  useEffect(() => { propsRef.current = props; dirty.current = true })
+  useEffect(() => {
+    let alive = true
+    void Promise.all(FONTS.map((f) => document.fonts.load(f, 'A').catch(() => null))).then(() => { if (alive) { setFontsOk(true); dirty.current = true } })
+    return () => { alive = false }
+  }, [])
+
+  useEffect(() => {
+    const cv = canvas.current
+    const box = wrap.current
+    if (!cv || !box) return
+    const ctx = cv.getContext('2d')
+    if (!ctx) return
+    let raf = 0
+    let pal: Palette = readPalette(box)
+    let hatch: CanvasPattern | null = null
+    let frame = 0
+    let last = 0
+    let resMapFor: unknown = null
+    let resMap = new Map<string, ResultMark>()
+    const ro = new ResizeObserver(() => { dirty.current = true })
+    ro.observe(box)
+    const mo = new MutationObserver(() => { pal = readPalette(box); hatch = null; dirty.current = true })
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onMq = () => { pal = readPalette(box); hatch = null; dirty.current = true }
+    mq.addEventListener('change', onMq)
+
+    const tick = (now: number) => {
+      raf = requestAnimationFrame(tick)
+      const p = propsRef.current
+      const live = p.mode === 'live'
+      const running = live && p.running && !!practice.player?.playing
+      if (!running && !dirty.current && now - last < 250) return
+      last = now
+      dirty.current = false
+      if (frame++ % 120 === 0) { pal = readPalette(box); hatch = null }
+      const w = Math.max(280, Math.floor(box.clientWidth))
+      const layout = layoutFor(p.song)
+      const bpb = layout.bpb
+      const geo = computeGeometry(layout, p.own, w, { showOthers: p.showOthers, fitBars: p.mode === 'static' ? p.bars : undefined })
+      const dpr = window.devicePixelRatio || 1
+      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(geo.height * dpr)) {
+        cv.width = Math.round(w * dpr); cv.height = Math.round(geo.height * dpr)
+        cv.style.height = `${geo.height}px`
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      if (!hatch) hatch = makeHatch(ctx, pal)
+      let st: DrawState
+      if (p.mode === 'live') {
+        const player = practice.player
+        const playing = running && player
+        const startBeat = (p.fromBar - 1) * bpb
+        const cur = playing ? (player as NonNullable<typeof player>).currentBeat : startBeat
+        const anchorX = geo.leftW + Math.round((w - geo.leftW) * 0.36)
+        const analysis = practice.analysis
+        if (resMapFor !== analysis) { resMapFor = analysis; resMap = resultMap(analysis?.notes) }
+        const showRes = p.feedback !== 'summary_only'
+        let sung: { beat: number; midi: number }[] | undefined
+        const segs = player?.segments ?? []
+        if (playing && p.feedback === 'live' && practice.snap.micState === 'on' && segs.length) {
+          sung = []
+          const frames = practice.frames
+          for (let i = Math.max(0, frames.length - 400); i < frames.length; i++) {
+            const f = frames[i]
+            let seg = null
+            for (let k = segs.length - 1; k >= 0; k--) if (f.t >= segs[k].ctxStart - 0.05 && f.t <= segCtx(segs[k], segs[k].beatEnd) + 0.05) { seg = segs[k]; break }
+            if (seg) sung.push({ beat: segBeat(seg, f.t), midi: f.midi })
+          }
+        }
+        const counting = playing && practice.snap.countingIn
+        st = {
+          geo, pal, layout, song: p.song, startBeat: cur, anchorX, showLesekopf: true, hatch,
+          range: { from: (p.fromBar - 1) * bpb, to: p.toBar * bpb },
+          results: showRes ? resMap : undefined, sung,
+          countIn: counting ? `Einzählen … ${Math.max(1, Math.ceil(startBeat - cur))}` : null,
+        }
+      } else {
+        const startBeat = (p.fromBar - 1) * bpb
+        const anchorX = geo.leftW + geo.barPad
+        st = {
+          geo, pal, layout, song: p.song, startBeat, anchorX, showLesekopf: false, hatch,
+          range: p.range ? { from: (p.range.fromBar - 1) * bpb, to: p.range.toBar * bpb } : undefined,
+          results: p.results ? resultMap(p.results) : undefined,
+          drifts: p.drifts?.map((d) => ({ beat: (d.bar - 1) * bpb + d.beat, label: d.label })),
+          mark: p.mark ? { fromBeat: (p.mark.fromBar - 1) * bpb, toBeat: p.mark.toBar * bpb, voice: p.mark.voice } : undefined,
+        }
+      }
+      draw(ctx, st)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => { cancelAnimationFrame(raf); ro.disconnect(); mo.disconnect(); mq.removeEventListener('change', onMq) }
+  }, [fontsOk])
+
+  return (
+    <div ref={wrap} className="notation">
+      <canvas ref={canvas} role="img" aria-label={props.label} />
+    </div>
+  )
+}
