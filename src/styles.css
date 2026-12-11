@@ -109,17 +109,15 @@ input[type='range']:disabled { opacity: 0.4; }
 .planband .btn { border-color: var(--on-ink); color: var(--on-ink); background: none; }
 .planband .btn:hover:not(:disabled) { background: var(--on-ink); color: var(--ink); }
 .songrow { display: grid; grid-template-columns: 56px minmax(0, 1fr) 200px 130px 140px auto; gap: 16px; align-items: center; min-height: 104px; padding: 12px 40px; margin: 0 -40px; border-bottom: 1px solid var(--line); }
-.songrow.sel { background: var(--ink); color: var(--on-ink); }
+.songrow { cursor: pointer; }
+.songrow:hover { background: var(--tint); }
+.songrow.sel { background: var(--tint); } /* gewählte Zeile nur leicht hinterlegt (kein schwarzes Feld) */
 .songrow .no { font: 400 14px var(--mono); color: var(--grey); }
-.songrow.sel .no, .songrow.sel .label, .songrow.sel .sub { color: var(--faint); }
 .songrow h3 { font-size: 34px; font-weight: 700; line-height: 1; overflow-wrap: anywhere; }
 .songrow .sub { font: 400 12px var(--mono); color: var(--grey); margin-top: 8px; }
 .songrow .val { font-size: 20px; font-weight: 650; }
 .songrow select { font-weight: 650; font-size: 18px; height: 40px; width: 100%; }
-.songrow.sel select { border-color: var(--on-ink); background: var(--ink); color: var(--on-ink); }
 .songrow .acts { display: flex; gap: 8px; }
-.songrow.sel .btn { background: var(--on-ink); color: var(--ink); border-color: var(--on-ink); }
-.songrow.sel .btn.ghost { background: none; color: var(--on-ink); }
 .footnote { display: flex; gap: 28px; padding: 18px 0; color: var(--grey); font-size: 15px; flex-wrap: wrap; align-items: center; }
 
 /* Üben */

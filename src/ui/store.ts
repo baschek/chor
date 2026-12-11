@@ -6,10 +6,12 @@ export interface UIState {
   screen: Screen
   practiceSongId: string | null
   reviewSongId: string | null
+  /** in der Liederliste gewähltes Lied (Klick auf eine Zeile); nur die Anzeige des Prüfberichts, kein Übungsstand */
+  songsSelId: string | null
   loggedOut: boolean
   toast: string | null
 }
-let state: UIState = { screen: 'songs', practiceSongId: null, reviewSongId: null, loggedOut: false, toast: null }
+let state: UIState = { screen: 'songs', practiceSongId: null, reviewSongId: null, songsSelId: null, loggedOut: false, toast: null }
 const listeners = new Set<() => void>()
 export const getUI = () => state
 export function setUI(p: Partial<UIState>) { state = { ...state, ...p }; listeners.forEach((l) => l()) }

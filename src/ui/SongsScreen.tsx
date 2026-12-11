@@ -17,7 +17,7 @@ function SongRow({ doc, index, selected, best }: { doc: SongDoc; index: number; 
   const my = song.my_voice && song.voices.some((v) => v.id === song.my_voice) ? song.my_voice : ''
   const checked = song.review_state === 'geprueft'
   return (
-    <li className={`songrow ${selected ? 'sel' : ''}`}>
+    <li className={`songrow ${selected ? 'sel' : ''}`} aria-current={selected ? 'true' : undefined} onClick={(e) => { if (!(e.target as HTMLElement).closest('button, select, label, a, input')) setUI({ songsSelId: doc.id }) }}>
       <span className="no">{String(index + 1).padStart(2, '0')}</span>
       <div>
         <h3>{song.title}</h3>
@@ -53,7 +53,7 @@ export default function SongsScreen() {
   const sessions = repo.list('session')
   const today = new Date().toISOString().slice(0, 10)
   const plans = repo.list('plan').filter((p) => planActive(p, today))
-  const openId = ui.practiceSongId ?? songs[0]?.id
+  const openId = songs.some((x) => x.id === ui.songsSelId) ? ui.songsSelId : null // nichts vorgewählt: kein Marker, Prüfbericht des ersten Lieds
   return (
     <section className="page" aria-labelledby="h-songs">
       <div className="pagehead">
@@ -98,7 +98,7 @@ export default function SongsScreen() {
       {songs.length > 0 && (
         <div className="footnote">
           {(() => {
-            const d = songs.find((s) => s.id === openId)?.data
+            const d = songs.find((s) => s.id === (openId ?? songs[0].id))?.data
             if (!d) return null
             const c = d.check
             const n = (c?.errors?.length ?? 0) + (c?.warnings?.length ?? 0) + (c?.uncertain?.length ?? 0)

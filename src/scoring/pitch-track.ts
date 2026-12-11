@@ -4,7 +4,8 @@ import { hzToMidi, midiToHz } from '../music/timeline'
 export interface PitchFrame { t: number; hz: number; clarity: number }
 export interface VoicedFrame { t: number; midi: number }
 
-export interface FrameFilter { minHz: number; maxHz: number; minClarity: number }
+/** `holdClarity`: einmal erkannt, bleibt ein Ton auch bei etwas geringerer Klarheit erhalten (Hysterese; Standard 0,8 · minClarity). */
+export interface FrameFilter { minHz: number; maxHz: number; minClarity: number; holdClarity?: number }
 
 /** Übliche Singbereiche (Hz) je Stimme inkl. Luft für Oktavfehler; Bass 70–350 Hz wie im Pflichtenheft. */
 const RANGES: Record<string, [number, number]> = {
@@ -19,9 +20,68 @@ export function rangeForVoice(voiceId: string, ownMidiRange?: { min: number; max
 
 export function filterFrames(frames: PitchFrame[], f: FrameFilter): VoicedFrame[] {
   const out: VoicedFrame[] = []
+  const hold = f.holdClarity ?? f.minClarity * 0.8
+  let on = false
   for (const fr of frames) {
-    if (!Number.isFinite(fr.hz) || fr.hz < f.minHz || fr.hz > f.maxHz || fr.clarity < f.minClarity) continue
+    const inRange = Number.isFinite(fr.hz) && fr.hz >= f.minHz && fr.hz <= f.maxHz
+    if (!inRange || fr.clarity < (on ? hold : f.minClarity)) { on = false; continue }
+    on = true
     out.push({ t: fr.t, midi: hzToMidi(fr.hz) })
+  }
+  return out
+}
+
+/**
+ * Oktavfehler korrigieren (tiefe Stimmen: der Detektor springt gern eine Oktave nach oben oder unten): Weicht ein Frame um etwa
+ * eine Oktave vom laufenden Median der letzten Töne ab, wird er zurückgesetzt. Hält die Abweichung `adopt` Frames in Folge an, ist es ein echter
+ * Sprung und die Oktave gilt ab dort (die zurückgehaltenen Frames bleiben bei der neuen Lage).
+ */
+export function fixOctaves(frames: VoicedFrame[], opts: { window?: number; adopt?: number; maxGap?: number } = {}): VoicedFrame[] {
+  const win = opts.window ?? 9
+  const adopt = opts.adopt ?? 5
+  const maxGap = opts.maxGap ?? 0.3
+  const out: VoicedFrame[] = []
+  const recent: number[] = []
+  let pending: VoicedFrame[] = []
+  let lastT = -Infinity
+  for (const f of frames) {
+    if (f.t - lastT > maxGap) { recent.length = 0; pending = [] }
+    lastT = f.t
+    const ref = recent.length >= 3 ? median(recent) : null
+    const shift = ref === null ? 0 : Math.round((f.midi - ref) / 12)
+    const off = ref !== null && shift !== 0 && Math.abs(f.midi - ref - 12 * shift) <= 1.5 && Math.abs(shift) === 1
+    if (!off) {
+      pending = []
+      out.push(f)
+      recent.push(f.midi); if (recent.length > win) recent.shift()
+      continue
+    }
+    pending.push(f)
+    if (pending.length >= adopt) { // echter Sprung: neue Lage übernehmen
+      for (const q of pending) { out.push(q); recent.push(q.midi); if (recent.length > win) recent.shift() }
+      pending = []
+    } else {
+      out.push({ t: f.t, midi: f.midi - 12 * shift })
+    }
+  }
+  return out
+}
+
+/**
+ * Anzeige-Linie: Lücken bis `maxGap` Sekunden werden überbrückt, die Punkte liegen in gleichen Zeitabständen (`step`), und zwischen
+ * den Messpunkten wird zeitproportional interpoliert (keine Treppen). Größere Lücken bleiben offen (`brk` = Stift absetzen).
+ */
+export function resampleLine(frames: VoicedFrame[], step = 1 / 60, maxGap = 0.15): (VoicedFrame & { brk?: boolean })[] {
+  const out: (VoicedFrame & { brk?: boolean })[] = []
+  for (let i = 0; i < frames.length; i++) {
+    const a = frames[i]
+    if (i === 0) { out.push({ ...a, brk: true }); continue }
+    const prev = frames[i - 1]
+    const gap = a.t - prev.t
+    if (gap > maxGap) { out.push({ ...a, brk: true }); continue }
+    const n = Math.floor(gap / step)
+    for (let j = 1; j < n; j++) out.push({ t: prev.t + j * step, midi: prev.midi + ((a.midi - prev.midi) * (j * step)) / gap })
+    out.push({ ...a })
   }
   return out
 }

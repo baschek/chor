@@ -11,9 +11,16 @@ export interface Settings {
   feedback: FeedbackMode
   headphonesAck: boolean
   clickVolume: number
+  /** Lesansicht: automatisch (Zeile ab Tempo 120), Zeile oder Laufband */
+  view: 'auto' | 'line' | 'scroll'
+  /** Klavierbegleitung aus den Akkorden, wenn es keine Aufnahme gibt */
+  pianoOn: boolean
+  pianoVol: number
+  /** Echo-Unterdrückung: die Wiedergabe wird nicht als Gesang gewertet (für Lautsprecher) */
+  echoSuppress: boolean
 }
 const KEY = 'chor.settings'
-const DEFAULTS: Settings = { theme: 'light', offsetMs: 0, useMic: true, showOthers: true, feedback: 'live', headphonesAck: false, clickVolume: 0.5 }
+const DEFAULTS: Settings = { theme: 'light', offsetMs: 0, useMic: true, showOthers: true, feedback: 'live', headphonesAck: false, clickVolume: 0.5, view: 'auto', pianoOn: true, pianoVol: 0.6, echoSuppress: false }
 
 function load(): Settings {
   try { return { ...DEFAULTS, ...(JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Settings>) } } catch { return { ...DEFAULTS } }

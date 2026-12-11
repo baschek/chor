@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FeedbackMode, SongData } from '../data/types'
 import { layoutFor } from '../notation/layout'
-import { computeGeometry, draw, makeHatch, readPalette, type DrawState, type Palette, type ResultMark } from '../notation/render'
+import { computeGeometry, draw, lineBarsFor, makeHatch, readPalette, type DrawState, type Palette, type ResultMark } from '../notation/render'
 import { practice } from '../session/practice'
 import { segBeat, segCtx, type ScoredNote } from '../scoring/analyze'
 
@@ -22,6 +22,8 @@ export interface LiveProps {
   k1: number
   running: boolean
   feedback: FeedbackMode
+  /** Lesansicht: Zeile (stehende Zeile, Cursor, danach umblättern) oder Laufband */
+  view?: 'line' | 'scroll'
 }
 export interface StaticProps {
   mode: 'static'
@@ -86,11 +88,14 @@ export default function NotationView(props: Props) {
       const w = Math.max(280, Math.floor(box.clientWidth))
       const layout = layoutFor(p.song)
       const bpb = layout.bpb
-      const geo = computeGeometry(layout, p.own, w, { showOthers: p.showOthers, fitBars: p.mode === 'static' ? p.bars : undefined })
+      const line = p.mode === 'live' && p.view === 'line'
+      const lineBars = lineBarsFor(w)
+      const geo = computeGeometry(layout, p.own, w, { showOthers: p.showOthers, fitBars: p.mode === 'static' ? p.bars : line ? lineBars : undefined })
+      const totalH = line ? geo.height * 2 : geo.height
       const dpr = window.devicePixelRatio || 1
-      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(geo.height * dpr)) {
-        cv.width = Math.round(w * dpr); cv.height = Math.round(geo.height * dpr)
-        cv.style.height = `${geo.height}px`
+      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(totalH * dpr)) {
+        cv.width = Math.round(w * dpr); cv.height = Math.round(totalH * dpr)
+        cv.style.height = `${totalH}px`
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       if (!hatch) hatch = makeHatch(ctx, pal)
@@ -104,16 +109,16 @@ export default function NotationView(props: Props) {
         const analysis = practice.analysis
         if (resMapFor !== analysis) { resMapFor = analysis; resMap = resultMap(analysis?.notes) }
         const showRes = p.feedback !== 'summary_only'
-        let sung: { beat: number; midi: number }[] | undefined
+        let sung: { beat: number; midi: number; brk?: boolean }[] | undefined
         const segs = player?.segments ?? []
         if (playing && p.feedback === 'live' && practice.snap.micState === 'on' && segs.length) {
           sung = []
-          const frames = practice.frames
-          for (let i = Math.max(0, frames.length - 400); i < frames.length; i++) {
+          const frames = practice.lineFrames
+          for (let i = 0; i < frames.length; i++) {
             const f = frames[i]
             let seg = null
             for (let k = segs.length - 1; k >= 0; k--) if (f.t >= segs[k].ctxStart - 0.05 && f.t <= segCtx(segs[k], segs[k].beatEnd) + 0.05) { seg = segs[k]; break }
-            if (seg) sung.push({ beat: segBeat(seg, f.t), midi: f.midi })
+            if (seg) sung.push({ beat: segBeat(seg, f.t), midi: f.midi, brk: f.brk })
           }
         }
         const counting = playing && practice.snap.countingIn
@@ -134,7 +139,21 @@ export default function NotationView(props: Props) {
           mark: p.mark ? { fromBeat: p.mark.fromK * bpb, toBeat: (p.mark.toK + 1) * bpb, voice: '' } : undefined,
         }
       }
-      draw(ctx, st)
+      if (line && p.mode === 'live') {
+        const bars = lineBars
+        const kNow = Math.max(p.k0, Math.min(p.k1, Math.floor(st.startBeat / bpb + 1e-9)))
+        const first = p.k0 + Math.floor((kNow - p.k0) / bars) * bars
+        const cursor = Math.max(p.k0 * bpb, Math.min((p.k1 + 1) * bpb, st.startBeat))
+        const anchorX = geo.leftW + geo.barPad
+        draw(ctx, { ...st, startBeat: first * bpb, anchorX, showLesekopf: false, cursorBeat: cursor })
+        if (first + bars < p.seq.length) { // nächste Zeile schon sichtbar, etwas blasser
+          ctx.save()
+          ctx.translate(0, geo.height)
+          draw(ctx, { ...st, startBeat: (first + bars) * bpb, anchorX, showLesekopf: false, sung: undefined, countIn: null })
+          ctx.fillStyle = pal.bg; ctx.globalAlpha = 0.45; ctx.fillRect(geo.leftW, 0, w - geo.leftW, geo.height); ctx.globalAlpha = 1
+          ctx.restore()
+        } else { ctx.fillStyle = pal.bg; ctx.fillRect(0, geo.height, w, geo.height) }
+      } else draw(ctx, st)
     }
     raf = requestAnimationFrame(tick)
     return () => { cancelAnimationFrame(raf); ro.disconnect(); mo.disconnect(); mq.removeEventListener('change', onMq) }

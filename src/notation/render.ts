@@ -5,6 +5,7 @@ import { beatX, resultKey, visibleBars, type NoteItem, type RestItem, type SongL
 import { passInfo } from '../music/flow'
 import { FONT, G, glyph, timeSigDigits, W } from './smufl'
 import { keyAlterations, keySigPosition } from './pitch'
+import { placeLyrics, syllableForPass, type Syllable } from './lyrics'
 
 export interface Palette {
   bg: string; ink: string; grey: string; line: string; faint: string; hit: string; octave: string; drift: string; tint: string
@@ -21,7 +22,7 @@ export function readPalette(el: HTMLElement): Palette {
 export type ResultStatus = 'hit' | 'octave' | 'wrong' | 'missed'
 export interface ResultMark { status: ResultStatus; sungMidi: number | null }
 
-export interface Row { id: string; own: boolean; sp: number; top: number; height: number; staffTop: number; staffBottom: number; markY: number; layout: VoiceLayout }
+export interface Row { id: string; own: boolean; sp: number; top: number; height: number; staffTop: number; staffBottom: number; markY: number; layout: VoiceLayout; /** Schriftgröße des Liedtexts (0 = keiner) und Grundlinie */ lyricPx: number; lyricBase: number }
 export interface Geometry {
   width: number; height: number; leftW: number; header: number; compact: boolean; spOwn: number; spOther: number; barPad: number; ppb: number; rows: Row[]
 }
@@ -46,8 +47,11 @@ export function computeGeometry(layout: SongLayout, ownId: string, width: number
     const pad = own ? 2.4 * sp : 3.2 * sp
     const staffTop = top + pad
     const staffBottom = staffTop + 4 * sp
-    const height = own ? pad + 4 * sp + 2.2 * sp + 22 : pad * 2 + 4 * sp
-    rows.push({ id: v.id, own, sp, top, height, staffTop, staffBottom, markY: staffBottom + 1.6 * sp, layout: v })
+    const lyricPx = own && v.lyricItems.length ? (compact ? 19 : 25) : 0
+    const markY = staffBottom + 1.6 * sp
+    const height = (own ? pad + 4 * sp + 2.2 * sp + 22 : pad * 2 + 4 * sp) + (lyricPx ? lyricPx + 10 : 0)
+    const lyricBase = markY + Math.max(8, 0.85 * sp) + 8 + lyricPx * 0.8
+    rows.push({ id: v.id, own, sp, top, height, staffTop, staffBottom, markY, layout: v, lyricPx, lyricBase })
     y += height
   }
   const bpb = layout.bpb
@@ -71,7 +75,9 @@ export interface DrawState {
   drifts?: { beat: number; label: string }[]
   /** Hervorhebung (Liedprüfung): Takte [from, to] einer Stimme */
   mark?: { fromBeat: number; toBeat: number; voice: string; label?: string }
-  sung?: { beat: number; midi: number }[]
+  sung?: { beat: number; midi: number; /** Stift absetzen (Lücke > 150 ms) */ brk?: boolean }[]
+  /** Zeilenansicht: Position des Cursors (Folge-Schlag); das Band steht, nichts wird abgedunkelt */
+  cursorBeat?: number
   countIn?: string | null
   hatch?: CanvasPattern | null
   /** Zahl der Wiederholung für Beschriftung */
@@ -234,6 +240,48 @@ function contY(row: Row, midi: number): number {
   return row.staffBottom - ((step - row.layout.clef.bottomStep) * row.sp) / 2
 }
 
+/** Liedtext unter der eigenen Stimme: Silben am Notenbeginn, Trennstriche, Melisma-Linie; Strophe nach Durchgang. */
+function drawLyrics(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, vbars: { k: number; bar: number; shift: number }[], info: { time: number; times: number }[]) {
+  const ppb = st.geo.ppb
+  const items: { x: number; span: number; syl: Syllable }[] = []
+  for (const vb of vbars) {
+    for (const l of row.layout.lyricsByBar.get(vb.bar) ?? []) {
+      const syl = syllableForPass(l.lyrics, info[vb.k]?.time ?? 1)
+      if (syl) items.push({ x: beatX(l.start + vb.shift, st.startBeat, st.anchorX, ppb), span: l.dur * ppb, syl })
+    }
+  }
+  if (!items.length) return
+  const fontOf = (px: number) => `600 ${px}px ${SANS}`
+  const measure = (t: string, px: number) => { ctx.font = fontOf(px); return ctx.measureText(t).width }
+  const placed = placeLyrics(items, row.lyricPx, measure)
+  const y = row.lyricBase
+  ctx.fillStyle = st.pal.ink
+  ctx.strokeStyle = st.pal.ink
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'alphabetic'
+  ctx.lineWidth = Math.max(1.5, row.lyricPx * 0.07)
+  placed.forEach((p, i) => {
+    const next = placed[i + 1]
+    if (p.syl.melisma) {
+      ctx.beginPath(); ctx.moveTo(p.x, y - row.lyricPx * 0.12); ctx.lineTo(p.x + Math.max(6, p.span - 2), y - row.lyricPx * 0.12); ctx.stroke()
+      return
+    }
+    ctx.font = fontOf(p.px)
+    ctx.fillText(p.syl.text, p.x, y)
+    const end = p.x + ctx.measureText(p.syl.text).width
+    if (p.syl.hyphen && next && next.x - end > 8) {
+      const hw = ctx.measureText('-').width
+      ctx.fillText('-', (end + next.x) / 2 - hw / 2, y)
+    }
+    if (next?.syl.melisma && next.x - (p.x + p.span) < 6) { // Linie von der Silbe bis zu ihrem Notenende
+      ctx.beginPath(); ctx.moveTo(end + 3, y - row.lyricPx * 0.12); ctx.lineTo(Math.max(end + 6, p.x + p.span - 2), y - row.lyricPx * 0.12); ctx.stroke()
+    }
+  })
+}
+
+/** Bars je Zeile in der Zeilenansicht (etwa vier, auf schmalen Bildschirmen weniger). */
+export const lineBarsFor = (width: number) => (width < 600 ? 3 : 4)
+
 export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
   const { geo, pal, layout } = st
   const ppb = geo.ppb
@@ -345,6 +393,7 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
         }
       }
     }
+    if (row.own && row.lyricPx) drawLyrics(ctx, st, row, vbars, info)
   }
 
   // Kopf: Taktzahlen (bei Wiederholung mit Durchgang), Studierbuchstaben, Akkorde
@@ -384,7 +433,7 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
       const x = X(p.beat)
       if (x < geo.leftW - 4 || x > W_ + 4) { pen = false; continue }
       const y = contY(own, p.midi)
-      if (!pen || p.beat - prev > 0.5) ctx.moveTo(x, y); else ctx.lineTo(x, y)
+      if (!pen || p.brk || p.beat - prev > 0.5) ctx.moveTo(x, y); else ctx.lineTo(x, y)
       pen = true; prev = p.beat
     }
     ctx.stroke()
@@ -419,6 +468,17 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
     ctx.globalAlpha = 0.5
     ctx.fillRect(st.anchorX, geo.header - 4, W_ - st.anchorX, H)
     ctx.globalAlpha = 1
+  }
+  if (st.cursorBeat !== undefined) { // Zeilenansicht: Cursor läuft durch die stehende Zeile
+    const x = X(st.cursorBeat)
+    if (x >= geo.leftW && x <= W_) {
+      ctx.fillStyle = pal.ink
+      ctx.fillRect(Math.round(x) - 2, geo.header - 6, 4, H - geo.header + 6)
+    }
+    if (st.countIn && own) {
+      ctx.fillStyle = pal.ink; ctx.font = `600 ${geo.compact ? 18 : 26}px ${SANS}`; ctx.textAlign = 'left'
+      ctx.fillText(st.countIn, geo.leftW + geo.barPad + 14, own.staffTop + 2.4 * own.sp)
+    }
   }
   ctx.restore()
 

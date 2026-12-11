@@ -104,9 +104,18 @@ Eine Sitzung wird nur gespeichert, wenn tatsächlich Töne erkannt wurden (Mikro
   Bindebögen und Pausen; geschrieben wird Tenor (`treble_8`) eine Oktave höher als klingend; fehlt eine Tonart im Lied, wird sie aus den Tönen geschätzt. Eigene Stimme groß und getönt,
   die anderen leise; das Band läuft an einem festen Lesekopf vorbei, es werden nur sichtbare Takte gezeichnet. Treffer, Oktave, Abdriften und nicht gesungen zeigen Farbe und Form.
   Bekannte Grenzen: Fähnchen statt Balken, keine Warnvorzeichen nach Taktwechsel.
-- **Eigene Aufnahme** (mp3/m4a/wav) als Begleitung: liegt nur in IndexedDB dieses Browsers, wird weder synchronisiert noch ins Repo geschrieben. Quelle Synthesizer, Aufnahme oder
-  beides mit Lautstärken, Startversatz (ms), Tempofaktor und „Takt 1 antippen“ (schätzt Versatz und Tempo). Im Übungstempo wird die Aufnahme tonhöhentreu gedehnt (eigenes WSOLA);
-  ändert man das Tempo mitten im Lauf, ändert sich bis zum nächsten Start die Tonhöhe. Die Aufnahme folgt dem notierten Ablauf; mit Kopfhörern üben, sonst hört das Mikrofon sie mit.
+- **Aufnahme vom Pi** (`song.data.audio`, Vertrag v2): wird mit dem Gerätetoken von `GET /chor/v1/songs/<id>/audio` geladen, gegen die sha256 geprüft und in IndexedDB (Speicher `audio`,
+  Schlüssel sha256) zwischengespeichert; danach läuft sie offline. Die `timemap` ordnet jedem Takt der notierten Spielfolge die Startzeit in der Datei zu (`src/audio/timemap.ts`): Übungsbereiche
+  und Fassungen springen an die richtige Stelle, das Tempo kommt aus der Aufnahme, Takte ohne Eintrag bleiben stumm und der Synthesizer spielt sie. Im Übungstempo wird gedehnt (WSOLA, Tonhöhe bleibt).
+  `transpose` (Aufnahme klingt so viele Halbtöne höher als die Noten) gleicht die Tonhöhe an; der Schalter „Originaltonart“ lässt die Aufnahme unverändert und schiebt Synthesizer und Auswertung.
+  „Takt 1 antippen“ und die lokale Datei (mp3/m4a/wav, nur in diesem Browser, nie synchronisiert) bleiben nur Ausweichlösung. Tempowechsel mitten im Lauf ändern bis zum nächsten Start die Tonhöhe.
+  Mit Kopfhörern üben, sonst hört das Mikrofon die Aufnahme mit (oder „Echo unterdrücken“ einschalten).
+- **Klavier aus Akkorden** (`src/music/chords.ts`, `piano.ts`): ohne Aufnahme begleitet ein abklingender Klavierklang aus den Akkordsymbolen (Bass tief, Akkord in der Mitte, ruhiges Muster), eigene Lautstärke.
+- **Liedtext** (`src/notation/lyrics.ts`): Silben unter der eigenen Stimme (Trennstriche, Melisma-Linie), bei Wiederholungen die Strophe des Durchgangs; auch in Liedprüfung und Auswertung.
+  Das Demo-Lied hat einen selbst erfundenen Text.
+- **Gesungene Linie**: Klarheit ab 0,75 mit Hysterese (hält bis 0,6), Lücken bis 150 ms überbrückt, zeitproportional abgetastet statt Treppen, Oktavfehler tiefer Stimmen werden korrigiert.
+  Die Sitzung sendet `trace` (Tonverlauf, höchstens 15 000 Werte), `seq_times` und `seq_bars` an den Pi.
+- **Lesansicht**: „Zeile“ (etwa vier Takte stehen, ein Cursor läuft, dann wird umgeblättert, die nächste Zeile ist schon sichtbar) oder „Laufband“ (fester Lesekopf); „Automatisch“ nimmt die Zeile ab Tempo 120.
 - **Schriften** selbst ausgeliefert (`@fontsource`): Archivo, Martian Mono und Bravura, alle SIL OFL, Lizenztexte in `public/licenses/`. Vite bettet keine Schriften ein
   (`assetsInlineLimit: 0`), weil die CSP kein `data:` erlaubt.
 - **Zeitachse**: Positionen in Viertelnoten; `beat`/`dur` des Vertrags sind schon Viertel. Bindungen (`tie`) werden stimmenweise zusammengefasst, `kind: clap` wird ein Klick und nicht bewertet.

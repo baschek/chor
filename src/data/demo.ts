@@ -17,6 +17,24 @@ const SOPRANO: [number, number][][] = [
   [[72, 2], [76, 2]], [[74, 2], [77, 2]], [[74, 2], [71, 2]], [[72, 4]],
 ]
 
+// Ausgedachter Text (zwei Strophen) für den Bass der Übung; je Notenbeginn ein Token (Vertrag v2), Haltebogen-Fortsetzungen zählen nicht.
+const VERSE1 = 'Wir sin- gen heu- te _ ei- nen ru- hi- gen Ton, und der A- bend klingt _ lang- sam aus. Ta- ge gehn still vor- bei, wir blei- ben hier zu- sam- men und sin- gen wei- ter bis der Mond am Him- mel steht.'.split(' ')
+const VERSE2 = 'Nun sin- gen wir noch _ ein mal den Ton, der uns trägt und hält durch Dur und Moll und auch durch die Nacht sin- gen wir wei- ter _ hel- le Stim- men klin- gen hoch und tief bis es still und gut ist Ruh.'.split(' ')
+
+function addLyrics(notes: NoteData[], verses: string[][]) {
+  let i = 0
+  let tied = false
+  for (const n of notes) {
+    if (!tied) {
+      n.lyrics = verses.map((v) => v[i])
+      n.lyric = n.lyrics[0]
+      i++
+    }
+    tied = !!n.tie
+  }
+  if (verses.some((v) => v.length !== i)) throw new Error(`Demo-Text: ${i} Notenanfänge, Silben je Strophe: ${verses.map((v) => v.length).join('/')}`)
+}
+
 function build(): SongData {
   const notes: Record<string, NoteData[]> = { S: [], A: [], T: [], B: [] }
   for (let b = 0; b < BARS; b++) {
@@ -32,6 +50,7 @@ function build(): SongData {
         { bar, beat: 2, dur: 1, midi: root }, { bar, beat: 3, dur: 1, midi: fifth })
     }
   }
+  addLyrics(notes.B, [VERSE1, VERSE2])
   const voices: VoiceDef[] = [
     { id: 'S', name: 'Sopran', clef: 'treble', octave_shift: 0, melody: true },
     { id: 'A', name: 'Alt', clef: 'treble', octave_shift: 0 },

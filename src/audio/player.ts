@@ -3,6 +3,7 @@
 import type { SongData } from '../data/types'
 import { beatsPerBar, beatsToSeconds, buildVoiceNotes, meanMidi, midiToHz, type TNote } from '../music/timeline'
 import type { RunSegment } from '../scoring/analyze'
+import type { PianoNote } from '../music/piano'
 import type { RecRun, RunBuffer } from './recording'
 import { timbreFor, type Timbre } from './timbres'
 
@@ -10,7 +11,11 @@ export type MetronomeMode = 'off' | 'all' | 'backbeat'
 
 export interface PlayEvent {
   beat: number
-  kind: 'note' | 'click' | 'clap'
+  kind: 'note' | 'click' | 'clap' | 'piano'
+  /** Folgetakt, zu dem das Ereignis gehört (für Lücken der Aufnahme) */
+  k?: number
+  midis?: number[]
+  vel?: number
   voice?: string
   dur?: number
   midi?: number
@@ -26,6 +31,8 @@ export interface PlayConfig {
   loop: boolean
   countIn: boolean
   metronome: MetronomeMode
+  /** Klavier-Begleitung (virtuelle Zeit wie die Folge), leer oder fehlend = keine */
+  piano?: PianoNote[]
 }
 
 /** Ereignisse für einen Durchlauf von `fromBeat` bis `toBeat` (ohne Einzählen), nach Zeit sortiert. */
@@ -71,8 +78,8 @@ export function buildSequenceEvents(voiceNotes: Record<string, TNote[]>, seq: nu
         if (!inBar && !tail) continue
         const start = inBar ? n.start : b0
         const beat = v0 + (start - b0)
-        if (n.clap || n.midi === null) { if (inBar) ev.push({ beat, kind: 'clap', voice }); continue }
-        ev.push({ beat, kind: 'note', voice, dur: Math.min(n.start + n.dur, maxEnd) - start, midi: n.midi })
+        if (n.clap || n.midi === null) { if (inBar) ev.push({ beat, kind: 'clap', voice, k }); continue }
+        ev.push({ beat, kind: 'note', voice, dur: Math.min(n.start + n.dur, maxEnd) - start, midi: n.midi, k })
       }
     }
   }
@@ -107,6 +114,11 @@ export class Player {
   private master: GainNode
   private synthBus: GainNode
   private recGain: GainNode
+  private gapBus: GainNode
+  private pianoBus: GainNode
+  private gapKs = new Set<number>()
+  /** Halbtöne, um die der Synthesizer nach oben geht (Originaltonart) */
+  pitchOffset = 0
   private recPlan: { runs: RecRun[]; raw: AudioBuffer; buffers: RunBuffer[] } | null = null
   private recStale = false
   private recSources: AudioBufferSourceNode[] = []
@@ -145,6 +157,12 @@ export class Player {
     this.recGain = ctx.createGain()
     this.recGain.gain.value = 0
     this.recGain.connect(this.master)
+    this.gapBus = ctx.createGain()
+    this.gapBus.gain.value = 0
+    this.gapBus.connect(this.master)
+    this.pianoBus = ctx.createGain()
+    this.pianoBus.gain.value = 0.6
+    this.pianoBus.connect(this.master)
     this.buildChannels()
   }
 
@@ -168,9 +186,14 @@ export class Player {
   // --- Eigene Aufnahme als Hintergrund ---
   /** Lautstärke von Synthesizer und Aufnahme (0 = aus); Klick und Metronom laufen unabhängig davon. */
   setSources(synth: number, rec: number) {
+    // Mit Aufnahme ohne Synthesizer: Takte ohne Aufnahme (Lücken) spielt der Synthesizer trotzdem
+    this.gapBus.gain.setTargetAtTime(rec > 0 && synth <= 0 ? 1 : 0, this.ctx.currentTime, 0.015)
     this.synthBus.gain.setTargetAtTime(synth, this.ctx.currentTime, 0.015)
     this.recGain.gain.setTargetAtTime(rec, this.ctx.currentTime, 0.015)
   }
+  /** Folgetakte ohne Aufnahme. */
+  setGaps(ks: number[]) { this.gapKs = new Set(ks) }
+  setPianoVolume(v: number) { this.pianoBus.gain.setTargetAtTime(v, this.ctx.currentTime, 0.015) }
   /** Aufnahme-Abschnitte (gedehnte Puffer) und der Rohpuffer für spontane Tempowechsel; null = keine Aufnahme. */
   setRecording(plan: { runs: RecRun[]; raw: AudioBuffer; buffers: RunBuffer[] } | null) { this.recPlan = plan }
   private stopRec() {
@@ -195,7 +218,7 @@ export class Player {
     const plan = this.recPlan
     if (!plan) return
     if (!this.recStale && fromBeat <= this.passStart + 1e-6) {
-      for (const rb of plan.buffers) this.startRecSource(rb.buffer, this.ctxAt(rb.run.vStart) + rb.delay, rb.offset, rb.duration, 1)
+      for (const rb of plan.buffers) this.startRecSource(rb.buffer, this.ctxAt(rb.run.vStart) + rb.delay, rb.offset, rb.duration, rb.playRate)
       return
     }
     for (const run of plan.runs) {
@@ -313,7 +336,9 @@ export class Player {
 
   private eventsFor(metronome: MetronomeMode): PlayEvent[] {
     const c = this.cfg
-    return buildSequenceEvents(this.voiceNotes, c.sequence, c.k0, c.k1, metronome, this.bpb)
+    const ev = buildSequenceEvents(this.voiceNotes, c.sequence, c.k0, c.k1, metronome, this.bpb)
+    for (const n of c.piano ?? []) ev.push({ beat: n.beat, kind: 'piano', dur: n.dur, midis: n.midis, vel: n.vel })
+    return c.piano?.length ? ev.sort((a, b) => a.beat - b.beat) : ev
   }
 
   private cancelFuture(from: number, all = false) {
@@ -352,6 +377,7 @@ export class Player {
   private play(e: PlayEvent, when: number) {
     if (e.kind === 'click') return this.click(when, e.accent ? 1500 : 1000, e.accent ? 1 : 0.7)
     if (e.kind === 'clap') return this.click(when, 2200, 0.8)
+    if (e.kind === 'piano') return this.pianoNote(e, when)
     const ch = this.channels.get(e.voice as string)
     if (!ch || e.midi === undefined) return
     const t = ch.timbre
@@ -359,15 +385,18 @@ export class Player {
     const end = when + dur
     const osc = this.ctx.createOscillator()
     osc.setPeriodicWave(ch.wave)
-    osc.frequency.value = midiToHz(e.midi)
+    osc.frequency.value = midiToHz(e.midi + this.pitchOffset)
     const env = this.ctx.createGain()
+    const gap = e.k !== undefined && this.gapKs.has(e.k)
+    const anySolo = [...this.channels.values()].some((c) => c.solo)
+    const level = gap ? (anySolo ? (ch.solo ? ch.vol : 0) : ch.mute ? 0 : ch.vol) : 1
     const attack = Math.min(t.attack, dur / 3)
     const release = Math.min(t.release, dur / 3)
     env.gain.setValueAtTime(0, when)
-    env.gain.linearRampToValueAtTime(t.trim * 0.5, when + attack)
-    env.gain.setValueAtTime(t.trim * 0.5, Math.max(when + attack, end - release))
+    env.gain.linearRampToValueAtTime(t.trim * 0.5 * level, when + attack)
+    env.gain.setValueAtTime(t.trim * 0.5 * level, Math.max(when + attack, end - release))
     env.gain.linearRampToValueAtTime(0, end)
-    osc.connect(env).connect(ch.gain)
+    osc.connect(env).connect(gap ? this.gapBus : ch.gain)
     let lfo: OscillatorNode | null = null
     if (t.vibratoHz > 0) {
       lfo = this.ctx.createOscillator()
@@ -393,6 +422,39 @@ export class Player {
     })
   }
 
+  /** Klavierton: wenige Teiltöne, schneller Anschlag, abklingend (tiefe Töne klingen länger). */
+  private pianoNote(e: PlayEvent, when: number) {
+    const midis = e.midis ?? []
+    if (!midis.length) return
+    const dur = Math.max(0.1, beatsToSeconds(e.dur ?? 1, this._bpm))
+    const peak = ((e.vel ?? 0.7) * 0.5) / Math.sqrt(midis.length)
+    const oscs: OscillatorNode[] = []
+    const gains: GainNode[] = []
+    for (const m of midis) {
+      const f = midiToHz(m)
+      const decay = Math.min(dur + 0.15, 0.9 + Math.max(0, (72 - m) / 36) * 2.2)
+      const env = this.ctx.createGain()
+      env.gain.setValueAtTime(0, when)
+      env.gain.linearRampToValueAtTime(peak, when + 0.006)
+      env.gain.setTargetAtTime(0.0001, when + 0.006, decay / 4)
+      const end = when + Math.max(decay, 0.2)
+      env.connect(this.pianoBus)
+      for (const [mult, amp] of [[1, 1], [2, 0.35], [3, 0.12]] as const) {
+        const o = this.ctx.createOscillator()
+        o.type = 'sine'
+        o.frequency.value = f * mult
+        const g = this.ctx.createGain()
+        g.gain.value = amp
+        o.connect(g).connect(env)
+        o.start(when)
+        o.stop(end + 0.2)
+        oscs.push(o)
+      }
+      gains.push(env)
+    }
+    this.scheduled.push({ at: when, stop: (w) => { for (const g of gains) { try { g.gain.cancelScheduledValues(w); g.gain.setTargetAtTime(0.0001, w, 0.02) } catch { /* egal */ } } for (const o of oscs) { try { o.stop(w + 0.1) } catch { /* egal */ } } } })
+  }
+
   /** Kurzer Klick (Metronom, Einzählen, Klatschen); läuft direkt auf dem Master, nicht über den Mixer. */
   click(when: number, freq: number, level: number) {
     const osc = this.ctx.createOscillator()
@@ -415,5 +477,7 @@ export class Player {
     this.master.disconnect()
     this.synthBus.disconnect()
     this.recGain.disconnect()
+    this.gapBus.disconnect()
+    this.pianoBus.disconnect()
   }
 }

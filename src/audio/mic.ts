@@ -28,9 +28,10 @@ export class Mic {
     this.src.connect(this.analyser) // bewusst nicht mit dem Ausgang verbunden (Rückkopplung)
   }
 
-  static async open(ctx: AudioContext): Promise<Mic> {
+  /** `echo`: Echo-Unterdrückung des Browsers (für Lautsprecher); sonst roh, damit der Gesang nicht verändert wird. */
+  static async open(ctx: AudioContext, echo = false): Promise<Mic> {
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      audio: { echoCancellation: echo, noiseSuppression: echo, autoGainControl: false },
     })
     return new Mic(ctx, stream)
   }

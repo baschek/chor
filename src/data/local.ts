@@ -7,13 +7,19 @@ export interface StoredRecording { songId: string; name: string; type: string; s
 interface LocalDB extends DBSchema {
   prefs: { key: string; value: unknown }
   recordings: { key: string; value: StoredRecording }
+  /** Aufnahmen vom Pi, Schlüssel = sha256 der Datei */
+  audio: { key: string; value: StoredAudio }
 }
+export interface StoredAudio { sha256: string; type: string; size: number; savedAt: string; blob: Blob }
 
 let dbp: Promise<IDBPDatabase<LocalDB>> | null = null
 function db(): Promise<IDBPDatabase<LocalDB>> {
   if (!dbp) {
-    dbp = openDB<LocalDB>('chor-local', 1, {
-      upgrade(d) { d.createObjectStore('prefs'); d.createObjectStore('recordings', { keyPath: 'songId' }) },
+    dbp = openDB<LocalDB>('chor-local', 2, {
+      upgrade(d, oldVersion) {
+        if (oldVersion < 1) { d.createObjectStore('prefs'); d.createObjectStore('recordings', { keyPath: 'songId' }) }
+        if (oldVersion < 2) d.createObjectStore('audio', { keyPath: 'sha256' })
+      },
     })
   }
   return dbp
@@ -66,3 +72,20 @@ export async function deleteRecording(songId: string): Promise<void> {
 }
 export interface RecordingMeta { name: string; type: string; size: number; savedAt: string }
 export const recordingMeta = (songId: string): RecordingMeta | null => (cache.get(`recmeta:${songId}`) as RecordingMeta | undefined) ?? null
+
+// --- Aufnahmen vom Pi (Zwischenspeicher, Schlüssel = sha256) ---
+export async function getAudio(sha256: string): Promise<Blob | undefined> {
+  try { return (await (await db()).get('audio', sha256))?.blob } catch { return undefined }
+}
+export async function putAudio(sha256: string, blob: Blob): Promise<boolean> {
+  try { await (await db()).put('audio', { sha256, type: blob.type, size: blob.size, savedAt: new Date().toISOString(), blob }); return true } catch { return false }
+}
+/** Entfernt Aufnahmen, die kein Lied mehr braucht (`keep` = sha256-Werte der aktuellen Lieder). */
+export async function pruneAudio(keep: Set<string>): Promise<number> {
+  try {
+    const d = await db()
+    let n = 0
+    for (const k of await d.getAllKeys('audio')) if (!keep.has(String(k))) { await d.delete('audio', k); n++ }
+    return n
+  } catch { return 0 }
+}

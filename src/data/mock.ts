@@ -25,6 +25,8 @@ export class MockBackend implements Backend {
   /** Nächste Anfragen mit diesem Fehler beantworten (z. B. 500 oder 404). */
   failWith: BackendError | null = null
   calls: string[] = []
+  /** Aufnahmen je Lied (nur für Tests und den Demo-Modus; der echte Pi liefert sie unter /songs/<id>/audio). */
+  audioFiles = new Map<string, Blob>()
   onChange?: () => void
 
   constructor(seed: Doc[] = DEMO_DOCS, state?: MockState) {
@@ -127,5 +129,10 @@ export class MockBackend implements Backend {
   async musicxml(): Promise<Blob | null> {
     this.guard('musicxml')
     return null
+  }
+
+  async audio(songId: string): Promise<Blob | null> {
+    this.guard('audio')
+    return this.audioFiles.get(songId) ?? null
   }
 }

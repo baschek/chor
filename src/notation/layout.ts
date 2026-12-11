@@ -75,7 +75,11 @@ export interface NoteItem {
   uncertain: boolean
   fermata: boolean
   clap: boolean
+  /** Silben aller Strophen am Notenbeginn (Vertrag v2), nur am ersten Stück einer Note */
+  lyrics?: string[]
 }
+/** Eine Silbenstelle: Notenbeginn der Stimme mit Text (Akkorde zählen einmal). */
+export interface LyricItem { start: number; dur: number; bar: number; lyrics: string[] }
 export interface RestItem { type: 'rest'; voice: string; start: number; dur: number; piece: Piece; bar: number; wholeBar: boolean }
 
 export interface VoiceLayout {
@@ -89,6 +93,9 @@ export interface VoiceLayout {
   /** dieselben Elemente nach Takt gruppiert (für die Anzeige in Spielfolge) */
   notesByBar: Map<number, NoteItem[]>
   restsByBar: Map<number, RestItem[]>
+  /** Silbenstellen nach Beginn sortiert (leer ohne Liedtext) */
+  lyricItems: LyricItem[]
+  lyricsByBar: Map<number, LyricItem[]>
 }
 export interface SongLayout {
   bpb: number
@@ -153,12 +160,14 @@ export function buildLayout(song: SongData): SongLayout {
         let at = s.start
         for (const p of durationPieces(s.dur)) { subs.push({ start: at, dur: p.beats, piece: p }); at += p.beats }
       }
+      const verses = n.lyrics && n.lyrics.length ? n.lyrics : n.lyric ? [n.lyric] : undefined
       subs.forEach((s, i) => {
         pieces.push({
           type: 'note', voice: v.id, start: s.start, dur: s.dur, piece: s.piece, bar: Math.floor(s.start / bpb + EPS) + 1,
           midi: n.midi, written, pos: sp ? sp.pos : 4, accidental: null,
           stemUp: sp ? sp.pos < 4 : false,
           tieNext: i < subs.length - 1 || tied, scoreKey: scoreKeyFor(start0, n.midi), uncertain: !!n.uncertain, fermata: !!n.fermata && i === 0, clap,
+          ...(i === 0 && verses && !clap ? { lyrics: verses } : {}),
         })
       })
     })
@@ -197,7 +206,16 @@ export function buildLayout(song: SongData): SongLayout {
     for (const n of pieces) { const l = notesByBar.get(n.bar); if (l) l.push(n); else notesByBar.set(n.bar, [n]) }
     const restsByBar = new Map<number, RestItem[]>()
     for (const r of rests) { const l = restsByBar.get(r.bar); if (l) l.push(r); else restsByBar.set(r.bar, [r]) }
-    return { id: v.id, name: v.name, clef, shift: octaveShift(v), notes: pieces, rests, notesByBar, restsByBar }
+    const lyricItems: LyricItem[] = []
+    const seenStart = new Set<number>()
+    for (const p of [...pieces].sort((a, b) => a.start - b.start)) {
+      if (!p.lyrics || seenStart.has(p.start)) continue
+      seenStart.add(p.start)
+      lyricItems.push({ start: p.start, dur: p.dur, bar: p.bar, lyrics: p.lyrics })
+    }
+    const lyricsByBar = new Map<number, LyricItem[]>()
+    for (const l of lyricItems) { const x = lyricsByBar.get(l.bar); if (x) x.push(l); else lyricsByBar.set(l.bar, [l]) }
+    return { id: v.id, name: v.name, clef, shift: octaveShift(v), notes: pieces, rests, notesByBar, restsByBar, lyricItems, lyricsByBar }
   })
   return { bpb, bars: song.bars, fifths, timeNum: num, timeDen: den, voices }
 }

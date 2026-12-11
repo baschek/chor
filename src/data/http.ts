@@ -92,6 +92,13 @@ export class HttpBackend implements Backend {
       throw e
     }
   }
+  /** Aufnahme des Liedes (Gerätetoken bzw. Sitzung wie sonst); null, wenn es keine gibt. */
+  async audio(songId: string) {
+    try { return await this.call<Blob>('GET', `/songs/${encodeURIComponent(songId)}/audio`, { as: 'blob' }) } catch (e) {
+      if (e instanceof BackendError && e.code === 'not_found') return null
+      throw e
+    }
+  }
 }
 
 // --- Anmeldung (ohne Zugang, daher eigene Funktionen) ---

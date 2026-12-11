@@ -9,6 +9,8 @@ export interface RecSettings {
   tempoFactor: number
   synthVol: number
   recVol: number
+  /** Originaltonart: Aufnahme unverändert, Synthesizer und Auswertung gehen um `transpose` nach oben */
+  originalKey?: boolean
 }
 export const DEFAULT_REC: RecSettings = { source: 'synth', offsetMs: 0, tempoFactor: 1, synthVol: 1, recVol: 1 }
 
@@ -38,7 +40,7 @@ export function matchAuto(seq: number[], auto: number[], k0 = 0): number[] {
  * Position in der Datei = Versatz + Liedschlag der Aufnahmefolge · 60 / (notiertes Tempo · Tempofaktor).
  */
 export function planRuns(seq: number[], auto: number[], k0: number, k1: number, bpb: number, songBpm: number, s: Pick<RecSettings, 'offsetMs' | 'tempoFactor'>): RecRun[] {
-  const ka = matchAuto(seq, auto, k0)
+  const ka = matchAuto(seq, auto, 0) // vom Anfang zuordnen: ein Bereich in der Wiederholung trifft den zweiten Durchgang
   const secPerBeat = 60 / (songBpm * Math.max(0.2, s.tempoFactor))
   const runs: RecRun[] = []
   for (let k = k0; k <= k1 && k < seq.length; k++) {
@@ -160,15 +162,16 @@ export function stretch(channels: Float32Array[], rate: number, win = 2048): Flo
 /** Hinweis: Dehnen nur, wenn der Unterschied hörbar ist; sonst Originalpuffer verwenden. */
 export const needsStretch = (rate: number) => Math.abs(rate - 1) > 0.004
 
-export interface RunBuffer { run: RecRun; buffer: AudioBuffer; /** Start im Puffer (s) */ offset: number; /** Dauer (s) */ duration: number; /** Verzögerung (s) nach dem Lauf-Start, falls die Datei erst später beginnt */ delay: number; raw: boolean }
+export interface RunBuffer { run: RecRun; /** Abspielrate des Puffers (Tonhöhenausgleich bei Transposition) */ playRate: number; buffer: AudioBuffer; /** Start im Puffer (s) */ offset: number; /** Dauer (s) */ duration: number; /** Verzögerung (s) nach dem Lauf-Start, falls die Datei erst später beginnt */ delay: number; raw: boolean }
 
 /**
  * Pufferstücke je Aufnahme-Abschnitt. `rate` = Dateisekunden je gespielter Sekunde (notiertes Tempo · Tempofaktor / Übungstempo):
  * ≠ 1 → gedehnt, die Tonhöhe bleibt. Läuft ein Abschnitt vor den Dateianfang, beginnt er entsprechend später.
  */
-export function buildRunBuffers(ctx: BaseAudioContext, raw: AudioBuffer, runs: RecRun[], rate: number): RunBuffer[] {
+export function buildRunBuffers(ctx: BaseAudioContext, raw: AudioBuffer, runs: RecRun[], rateOf: number | ((run: RecRun) => number), pitch = 1): RunBuffer[] {
   const out: RunBuffer[] = []
   for (const run of runs) {
+    const rate = (typeof rateOf === 'number' ? rateOf : rateOf(run)) / pitch // Dehnung; abgespielt wird mit `pitch`
     const dur = (run.vEnd - run.vStart) * run.secPerBeat
     let from = run.fileStart
     let delayFile = 0
@@ -184,9 +187,9 @@ export function buildRunBuffers(ctx: BaseAudioContext, raw: AudioBuffer, runs: R
       const st = stretch(chans, rate)
       const buf = ctx.createBuffer(st.length, st[0].length, sr)
       st.forEach((d, c) => buf.copyToChannel(d as Float32Array<ArrayBuffer>, c))
-      out.push({ run, buffer: buf, offset: 0, duration: buf.duration, delay: delayFile / rate, raw: false })
+      out.push({ run, buffer: buf, offset: 0, duration: buf.duration, delay: delayFile / rate / pitch, raw: false, playRate: pitch })
     } else {
-      out.push({ run, buffer: raw, offset: from, duration: to - from, delay: delayFile, raw: true })
+      out.push({ run, buffer: raw, offset: from, duration: to - from, delay: delayFile / pitch, raw: true, playRate: pitch })
     }
   }
   return out

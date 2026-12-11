@@ -3,17 +3,21 @@
 import { useSyncExternalStore } from 'react'
 import { Mic } from '../audio/mic'
 import { Player, type MetronomeMode } from '../audio/player'
-import { buildRunBuffers, DEFAULT_REC, planRuns, type RecSettings, type RunBuffer } from '../audio/recording'
-import { deleteRecording, getPref, loadRecording, recordingMeta, saveRecording, setPref } from '../data/local'
+import { buildRunBuffers, DEFAULT_REC, planRuns, type RecRun, type RecSettings, type RunBuffer } from '../audio/recording'
+import { barSpans, pitchFactor, planTimemapRuns } from '../audio/timemap'
+import { deleteRecording, getAudio, getPref, loadRecording, putAudio, recordingMeta, saveRecording, setPref } from '../data/local'
+import { buildPianoEvents } from '../music/piano'
 import { DEFAULT_FLOW, passInfo, resolveFlow, sliceFor, type FlowSetting } from '../music/flow'
-import type { FeedbackMode, SessionData, SongData, Stage } from '../data/types'
+import type { AudioInfo, FeedbackMode, SessionData, SongData, Stage } from '../data/types'
 import { beatsPerBar, voiceRangeMidi, buildVoiceNotes } from '../music/timeline'
 import { stageMix } from '../music/stages'
 import { analyzeRun, buildSession, weakestBars, type Analysis, type RunSegment, type Weakest } from '../scoring/analyze'
-import { estimateLatency, filterFrames, medianSmooth, rangeForVoice, type PitchFrame, type VoicedFrame } from '../scoring/pitch-track'
+import { estimateLatency, filterFrames, fixOctaves, medianSmooth, rangeForVoice, resampleLine, type PitchFrame, type VoicedFrame } from '../scoring/pitch-track'
+import { buildSeqTimes, buildTrace } from '../scoring/trace'
 import { getSettings } from '../settings'
 
-export const MIN_CLARITY = 0.9
+/** Klarheit, ab der ein Ton gilt; einmal erkannt, bleibt er bis ca. 0,6 erhalten (Hysterese in filterFrames). */
+export const MIN_CLARITY = 0.75
 export interface VoiceMix { vol: number; mute: boolean; solo: boolean; pan: number }
 
 export interface ResultView {
@@ -41,6 +45,8 @@ export interface PracticeSnapshot {
   flowWarnings: string[]
   /** Meldung zur Aufnahme („wird geladen …“), sonst null */
   recMsg: string | null
+  /** Aufnahme vom Pi: Zustand des Ladens (none = das Lied hat keine) */
+  audio: { state: 'none' | 'loading' | 'ready' | 'error'; msg: string | null }
   loop: boolean
   countIn: boolean
   metronome: MetronomeMode
@@ -59,7 +65,7 @@ export interface PracticeSnapshot {
 }
 
 const INITIAL: PracticeSnapshot = {
-  phase: 'idle', songId: null, voice: 'B', fromBar: 1, toBar: 1, seq: [], k0: 0, k1: 0, flowWarnings: [], recMsg: null, loop: false, countIn: true, metronome: 'off', bpm: 100, stage: 1,
+  phase: 'idle', songId: null, voice: 'B', fromBar: 1, toBar: 1, seq: [], k0: 0, k1: 0, flowWarnings: [], recMsg: null, audio: { state: 'none', msg: null }, loop: false, countIn: true, metronome: 'off', bpm: 100, stage: 1,
   mix: {}, micState: 'off', micError: null, driftVoice: null, scored: 0, hits: 0, countingIn: false, result: null, calibrating: false,
 }
 
@@ -82,7 +88,11 @@ class Practice {
   private feedback: FeedbackMode = 'live'
   private melody: string | null = null
   private auto: number[] = []
-  private raw: { songId: string; buffer: AudioBuffer } | null = null
+  private raw: { key: string; buffer: AudioBuffer } | null = null
+  /** Holt die Aufnahme eines Liedes vom Pi (von main.tsx gesetzt); null = keine */
+  audioFetch?: (songId: string) => Promise<Blob | null>
+  private audioBlob: { sha: string; blob: Blob } | null = null
+  private traceOrigin = 0
   private runCache: { key: string; buffers: RunBuffer[] } | null = null
   private preview: { src: AudioBufferSourceNode; startCtx: number } | null = null
   onSession?: (d: SessionData, songId: string) => void
@@ -108,7 +118,47 @@ class Practice {
       this.set({ voice })
     }
     this.recomputeFlow()
+    void this.ensureAudio()
   }
+
+  // --- Aufnahme vom Pi ---
+  serverAudio(): AudioInfo | null { return this.song?.audio ?? null }
+  /** Lädt die Aufnahme des Liedes (Zwischenspeicher IndexedDB, Schlüssel sha256; sonst vom Pi, Prüfsumme wird geprüft). */
+  ensureAudio(retry = false): Promise<boolean> {
+    if (!this.audioLoad) this.audioLoad = this.loadAudio(retry).finally(() => { this.audioLoad = null })
+    return this.audioLoad
+  }
+  private audioLoad: Promise<boolean> | null = null
+  private async loadAudio(retry: boolean): Promise<boolean> {
+    const a = this.serverAudio()
+    const id = this.snap.songId
+    if (!a || !id) { this.audioBlob = null; this.set({ audio: { state: 'none', msg: null } }); return false }
+    if (this.audioBlob?.sha === a.sha256) { if (this.snap.audio.state !== 'ready') this.set({ audio: { state: 'ready', msg: null } }); return true }
+    if (this.snap.audio.state === 'error' && !retry && this.failedSha === a.sha256) return false
+    this.set({ audio: { state: 'loading', msg: 'Aufnahme wird geladen …' } })
+    try {
+      let blob = await getAudio(a.sha256)
+      if (!blob) {
+        if (!this.audioFetch) throw new Error('offline')
+        const got = await this.audioFetch(id)
+        if (!got) throw new Error('missing')
+        const sum = await sha256Hex(await got.arrayBuffer())
+        if (sum && sum !== a.sha256) throw new Error('checksum')
+        blob = got
+        await putAudio(a.sha256, got)
+      }
+      this.audioBlob = { sha: a.sha256, blob }
+      this.failedSha = null
+      this.set({ audio: { state: 'ready', msg: null } })
+      return true
+    } catch (e) {
+      this.failedSha = a.sha256
+      const m = e instanceof Error ? e.message : ''
+      this.set({ audio: { state: 'error', msg: m === 'checksum' ? 'Die Aufnahme ist beschädigt (Prüfsumme stimmt nicht).' : m === 'missing' ? 'Die Aufnahme liegt nicht (mehr) auf dem Pi.' : 'Die Aufnahme konnte nicht geladen werden (offline?).' } })
+      return false
+    }
+  }
+  private failedSha: string | null = null
 
   // --- Fassung / Ablauf ---
   flowSetting(): FlowSetting { return getPref(`flow:${this.snap.songId}`, DEFAULT_FLOW) }
@@ -141,7 +191,9 @@ class Practice {
   }
 
   // --- Eigene Aufnahme (nur lokal) ---
-  recSettings(): RecSettings { return getPref(`rec:${this.snap.songId}`, DEFAULT_REC) }
+  recSettings(): RecSettings { return getPref(`rec:${this.snap.songId}`, { ...DEFAULT_REC, source: this.serverAudio() ? 'recording' : 'synth' } as RecSettings) }
+  /** Ob die Aufnahme vom Pi benutzt wird (sonst die lokale Datei als Ausweichlösung). */
+  get useServer(): boolean { return !!this.serverAudio() }
   setRec(p: Partial<RecSettings>) {
     if (!this.snap.songId) return
     const next = { ...this.recSettings(), ...p }
@@ -153,15 +205,21 @@ class Practice {
   private async ensureRaw(): Promise<AudioBuffer | null> {
     const id = this.snap.songId
     if (!id) return null
-    if (this.raw && this.raw.songId === id) return this.raw.buffer
-    const rec = await loadRecording(id)
-    if (!rec) return null
+    const server = this.serverAudio()
+    const key = server ? server.sha256 : `local:${id}`
+    if (this.raw && this.raw.key === key) return this.raw.buffer
+    let blob: Blob | undefined
+    if (server) {
+      if (!(await this.ensureAudio())) return null
+      blob = this.audioBlob?.blob
+    } else blob = (await loadRecording(id))?.blob
+    if (!blob) return null
     this.set({ recMsg: 'Aufnahme wird geladen …' })
     try {
       if (!this.ctx) this.ctx = new AudioContext({ latencyHint: 'interactive' })
-      const buffer = await this.ctx.decodeAudioData(await rec.blob.arrayBuffer())
-      this.raw = { songId: id, buffer }
-      setPref(`recdur:${id}`, { sec: buffer.duration })
+      const buffer = await this.ctx.decodeAudioData(await blob.arrayBuffer())
+      this.raw = { key, buffer }
+      if (!server) setPref(`recdur:${id}`, { sec: buffer.duration })
       this.set({ recMsg: null })
       return buffer
     } catch {
@@ -192,7 +250,7 @@ class Practice {
     this.runCache = null
     this.setRec({ source: 'synth' })
   }
-  hasRecording(): boolean { return !!this.snap.songId && !!recordingMeta(this.snap.songId) }
+  hasRecording(): boolean { return this.useServer || (!!this.snap.songId && !!recordingMeta(this.snap.songId)) }
   /** Aufnahme ab `fromSec` abspielen (für „Takt 1 antippen“); Position über previewPos. */
   async startPreview(fromSec = 0): Promise<boolean> {
     this.stopPreview()
@@ -214,27 +272,42 @@ class Practice {
   /** Position der laufenden Vorschau in Sekunden der Datei. */
   get previewPos(): number | null { return this.preview && this.ctx ? this.ctx.currentTime - this.preview.startCtx : null }
 
-  /** Aufnahme für diesen Start vorbereiten: Abschnitte, ggf. gedehnt auf das Übungstempo. */
-  private async prepareRecording(player: Player) {
+  /** Aufnahme für diesen Start vorbereiten: Abschnitte (aus der timemap des Pi oder den Antipp-Werten), ggf. gedehnt auf das Übungstempo und in der Tonhöhe angepasst. */
+  private async prepareRecording(player: Player): Promise<boolean> {
     const rs = this.recSettings()
     const song = this.song
-    if (rs.source === 'synth' || !song || !this.snap.songId || !this.hasRecording()) { player.setRecording(null); player.setSources(1, 0); return }
+    player.pitchOffset = 0
+    player.setGaps([])
+    const none = () => { player.setRecording(null); player.setSources(1, 0); return false }
+    if (rs.source === 'synth' || !song || !this.snap.songId || !this.hasRecording()) return none()
     const raw = await this.ensureRaw()
-    if (!raw) { player.setRecording(null); player.setSources(1, 0); return }
+    if (!raw) return none()
     const s = this.snap
     const bpb = beatsPerBar(song.time_signature)
-    const runs = planRuns(s.seq, this.auto, s.k0, s.k1, bpb, song.tempo_bpm, rs)
-    const rate = (song.tempo_bpm * rs.tempoFactor) / s.bpm
-    const key = `${s.songId}|${s.seq.join(',')}|${s.k0}-${s.k1}|${rs.offsetMs}|${rs.tempoFactor}|${s.bpm}`
+    const info = this.serverAudio()
+    const transpose = info?.transpose ?? 0
+    const original = !!rs.originalKey && transpose !== 0
+    const pitch = info ? pitchFactor(transpose, original) : 1
+    let runs: RecRun[]
+    let gaps: number[] = []
+    if (info?.timemap?.length) {
+      const plan = planTimemapRuns(s.seq, this.auto, barSpans(info.timemap, info.end), s.k0, s.k1, bpb)
+      runs = plan.runs; gaps = plan.gaps
+    } else runs = planRuns(s.seq, this.auto, s.k0, s.k1, bpb, song.tempo_bpm, rs)
+    const key = `${s.songId}|${info?.sha256 ?? 'local'}|${s.seq.join(',')}|${s.k0}-${s.k1}|${rs.offsetMs}|${rs.tempoFactor}|${s.bpm}|${pitch.toFixed(4)}`
     let buffers = this.runCache?.key === key ? this.runCache.buffers : null
     if (!buffers) {
-      if (Math.abs(rate - 1) > 0.004) { this.set({ recMsg: 'Aufnahme wird auf das Übungstempo gedehnt …' }); await new Promise((r) => setTimeout(r, 30)) }
-      buffers = buildRunBuffers(player.ctx, raw, runs, rate)
+      const rateOf = (r: RecRun) => (r.secPerBeat * s.bpm) / 60 // Dateisekunden je gespielter Sekunde (< 1 = langsamer üben)
+      if (runs.some((r) => Math.abs(rateOf(r) / pitch - 1) > 0.004)) { this.set({ recMsg: 'Aufnahme wird auf das Übungstempo gedehnt …' }); await new Promise((r) => setTimeout(r, 30)) }
+      buffers = buildRunBuffers(player.ctx, raw, runs, rateOf, pitch)
       this.runCache = { key, buffers }
       this.set({ recMsg: null })
     }
     player.setRecording({ runs, raw, buffers })
+    player.setGaps(gaps)
+    player.pitchOffset = original ? transpose : 0
     player.setSources(rs.source === 'recording' ? 0 : rs.synthVol, rs.recVol)
+    return true
   }
   setMelody(melody: string | null) { this.melody = melody; if (this.snap.stage && this.snap.stage >= 5) this.applyStage(this.snap.stage) }
   setVoice(voice: string) { this.set({ voice }); if (this.snap.stage) this.applyStage(this.snap.stage); this.recomputeFlow() }
@@ -291,19 +364,22 @@ class Practice {
   // --- Start / Stop ---
   async start(feedback: FeedbackMode) {
     if (!this.song || this.snap.phase === 'running') return
+    const song = this.song
     const st = getSettings()
     this.feedback = feedback
     const player = this.ensurePlayer()
     await player.ctx.resume()
     this.stopPreview()
-    await this.prepareRecording(player)
+    const withRec = await this.prepareRecording(player)
+    player.setPianoVolume(st.pianoVol)
+    const piano = st.pianoOn && !withRec && (song.chords?.length ?? 0) > 0 ? buildPianoEvents(song, this.snap.seq, this.snap.k0, this.snap.k1, this.barLength) : []
     this.rawFrames = []; this.voiced = []; this.smoothed = []; this.smoothedUpTo = 0; this.analysis = null
     this.mic?.close(); this.mic = null
     let micState: PracticeSnapshot['micState'] = 'off'
     let micError: string | null = null
     if (st.useMic) {
       try {
-        this.mic = await Mic.open(player.ctx)
+        this.mic = await Mic.open(player.ctx, st.echoSuppress)
         this.mic.userOffset = st.offsetMs / 1000
         micState = 'on'
       } catch (e) {
@@ -315,7 +391,8 @@ class Practice {
     this.startMs = Date.now()
     this.set({ phase: 'running', result: null, micState, micError, driftVoice: null, scored: 0, hits: 0 })
     const s = this.snap
-    player.start({ sequence: s.seq, k0: s.k0, k1: s.k1, loop: s.loop, countIn: s.countIn, metronome: s.metronome }, s.bpm)
+    this.traceOrigin = player.ctx.currentTime
+    player.start({ sequence: s.seq, k0: s.k0, k1: s.k1, loop: s.loop, countIn: s.countIn, metronome: s.metronome, piano }, s.bpm)
     this.loop()
   }
 
@@ -335,7 +412,10 @@ class Practice {
     if (!this.song) return []
     const own = buildVoiceNotes(this.song)[this.snap.voice] ?? []
     const r = rangeForVoice(this.snap.voice, voiceRangeMidi(own))
-    this.voiced = filterFrames(this.rawFrames, { ...r, minClarity: MIN_CLARITY })
+    const up = this.originalKeyShift()
+    const scale = 2 ** (up / 12) // Originaltonart: der Chor singt höher als notiert
+    this.voiced = fixOctaves(filterFrames(this.rawFrames, { minHz: r.minHz * scale, maxHz: r.maxHz * scale, minClarity: MIN_CLARITY }))
+    if (up) this.voiced = this.voiced.map((f) => ({ t: f.t, midi: f.midi - up }))
     const from = Math.max(0, this.smoothedUpTo - 4)
     const tail = medianSmooth(this.voiced.slice(from))
     this.smoothed = [...this.smoothed.slice(0, from), ...tail]
@@ -355,6 +435,12 @@ class Practice {
     const active = this.analysis.drift.active
     const driftVoice = this.feedback === 'live' && active ? (this.song.voices.find((v) => v.id === active.toVoice)?.name ?? active.toVoice) : null
     this.set({ scored: this.analysis.notes.length, hits, driftVoice, countingIn: p.countingIn })
+  }
+
+  /** Halbtöne, um die in der Originaltonart höher gesungen wird (sonst 0). */
+  private originalKeyShift(): number {
+    const a = this.serverAudio()
+    return a && this.recSettings().originalKey && this.recSettings().source !== 'synth' ? (a.transpose ?? 0) : 0
   }
 
   /** Nach dem natürlichen Ende kurz auf die letzten Frames warten. */
@@ -387,6 +473,13 @@ class Practice {
         hitRatio: data.notes_scored ? (data.hit ?? 0) / data.notes_scored : null, seq: this.snap.seq,
         reason: ok ? undefined : 'Es wurden keine gesungenen Töne erkannt – die Sitzung wird nicht gespeichert.',
       }
+      if (ok) {
+        const end = p?.ctx.currentTime ?? this.traceOrigin
+        const tr = buildTrace(frames, this.traceOrigin, end)
+        if (tr) data.trace = tr
+        const st = buildSeqTimes(segments, this.snap.seq, this.barLength, this.traceOrigin)
+        if (st.seq_times.length) { data.seq_times = st.seq_times; data.seq_bars = st.seq_bars }
+      }
       if (ok && s.songId) this.onSession?.(data, s.songId)
     } else {
       result = { session: null, saved: false, analysis: { notes: [], drift: { verdicts: [], segments: [], active: null }, observations: [] }, segments, weakest: [], hitRatio: null, seq: this.snap.seq, reason: 'Ohne Mikrofon wird nichts ausgewertet.' }
@@ -401,6 +494,15 @@ class Practice {
   // --- Live-Daten für die Anzeige ---
   /** Sungene Linie (geglättet) mit Zeit im Takt des Spielers. */
   get frames(): VoicedFrame[] { return this.smoothed }
+  private lineCache: { src: VoicedFrame[]; n: number; out: ReturnType<typeof resampleLine> } | null = null
+  /** Anzeige-Linie: Lücken bis 150 ms überbrückt, zeitproportional abgetastet; `brk` = Stift absetzen. */
+  get lineFrames(): ReturnType<typeof resampleLine> {
+    const f = this.smoothed
+    if (this.lineCache?.src === f && this.lineCache.n === f.length) return this.lineCache.out
+    const out = resampleLine(f.slice(-1200))
+    this.lineCache = { src: f, n: f.length, out }
+    return out
+  }
   get feedbackMode() { return this.feedback }
 
   // --- Latenzmessung ---
@@ -442,3 +544,13 @@ export const practice = new Practice()
 export function usePractice(): PracticeSnapshot {
   return useSyncExternalStore(practice.subscribe, practice.getSnapshot)
 }
+
+/** SHA-256 als Hex (leer, wenn der Browser crypto.subtle nicht anbietet, z. B. ohne sicheren Kontext). */
+async function sha256Hex(buf: ArrayBuffer): Promise<string> {
+  try {
+    if (!globalThis.crypto?.subtle) return ''
+    const d = new Uint8Array(await crypto.subtle.digest('SHA-256', buf))
+    return Array.from(d, (b) => b.toString(16).padStart(2, '0')).join('')
+  } catch { return '' }
+}
+export { sha256Hex }

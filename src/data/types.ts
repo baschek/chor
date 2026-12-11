@@ -22,6 +22,26 @@ export interface NoteData {
   uncertain?: boolean
   kind?: string
   fermata?: boolean
+  /** Silbe der 1. Strophe (`Sil`, `Sil-`, `_` = Melisma); fehlt bei Noten ohne Text und bei Haltebogen-Fortsetzungen (Vertrag v2) */
+  lyric?: string
+  /** alle Strophen, Index = Strophe − 1; `*` = in dieser Strophe kein Text */
+  lyrics?: string[]
+}
+/** Eintrag der Taktzeiten einer Aufnahme: Takt `k` der notierten Spielfolge (gedruckte Nummer `bar`) beginnt bei `t` Sekunden in der Datei. */
+export interface TimemapEntry { k: number; bar: number; t: number }
+/** Aufnahme eines Liedes auf dem Pi (Vertrag v2); geschrieben nur vom Pi. */
+export interface AudioInfo {
+  sha256: string
+  mime: string
+  bytes: number
+  duration?: number
+  source?: string
+  /** Halbtöne, um die die Aufnahme höher klingt als die Noten */
+  transpose?: number
+  timemap?: TimemapEntry[]
+  /** Ende des letzten Takts (Sekunden in der Datei) */
+  end?: number
+  updated_at?: string
 }
 export interface SectionMark { mark: string; bar: number }
 export interface ChordMark { bar: number; beat: number; symbol: string }
@@ -45,6 +65,7 @@ export interface SongData {
   review_state?: ReviewState
   check?: CheckReport
   notes_text?: string
+  audio?: AudioInfo
   [extra: string]: unknown
 }
 export interface FocusRange { from_bar: number; to_bar: number; label?: string }
@@ -61,6 +82,8 @@ export interface PlanData {
 }
 export interface DriftEntry { bar: number; beat: number; to_voice: string; seconds: number }
 export interface PerBarEntry { bar: number; hit_ratio: number; drifts: number }
+/** Gesungener Tonverlauf: ein MIDI-Wert (Vierteltöne) alle `dt` Sekunden ab `t0`, `null` = stimmlos. */
+export interface TraceData { dt: number; t0: number; midi: (number | null)[] }
 export interface SessionData {
   song_id: string
   voice: string
@@ -80,6 +103,10 @@ export interface SessionData {
   drift?: DriftEntry[]
   per_bar?: PerBarEntry[]
   device?: string
+  trace?: TraceData
+  /** Startzeit (Sekunden ab Start) und gedruckter Takt je gespieltem Takt */
+  seq_times?: number[]
+  seq_bars?: number[]
   [extra: string]: unknown
 }
 
@@ -138,4 +165,6 @@ export interface Backend {
   push(ops: Op[]): Promise<PushResponse>
   /** MusicXML eines Liedes (nur der echte Server; der Demo-Server liefert null). */
   musicxml(songId: string): Promise<Blob | null>
+  /** Aufnahme eines Liedes (nur der echte Server; Demo: null). Wirft BackendError bei Netz- oder Anmeldefehlern. */
+  audio(songId: string): Promise<Blob | null>
 }

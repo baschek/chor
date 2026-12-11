@@ -169,7 +169,10 @@ export default function PracticeScreen() {
   const mm = melodyVoiceId(song, rememberedMelody(doc.id))
   const flow = practice.flowSetting()
   const rec = practice.recSettings()
-  const meta = recordingMeta(doc.id)
+  const info = practice.serverAudio()
+  const meta = info ? { name: info.source ?? 'Aufnahme vom Pi', size: info.bytes } : recordingMeta(doc.id)
+  const viewMode = st.view === 'auto' ? (p.bpm > 120 ? 'line' : 'scroll') : st.view
+  const transpose = info?.transpose ?? 0
   const ownName = song.voices.find((v) => v.id === p.voice)?.name ?? p.voice
   const fromBarNow = p.fromBar
   const setRec = (r: Partial<RecSettings>) => practice.setRec(r)
@@ -198,7 +201,7 @@ export default function PracticeScreen() {
           : <div className="bar" role="status" aria-live="off">{barLabel}{running && p.micState === 'on' && st.feedback === 'live' && <span className="mono">{p.scored} bewertet · {p.hits} richtig</span>}{p.micError && <span className="warn-text"> {p.micError}</span>}</div>}
       </div>
 
-      <NotationView mode="live" song={song} own={p.voice} showOthers={st.showOthers} label={`Notenansicht ${song.title}`} seq={p.seq} k0={p.k0} k1={p.k1} running={running} feedback={st.feedback} />
+      <NotationView mode="live" song={song} own={p.voice} showOthers={st.showOthers} label={`Notenansicht ${song.title}`} seq={p.seq} k0={p.k0} k1={p.k1} running={running} feedback={st.feedback} view={viewMode} />
 
       <div className="legend" aria-label="Legende">
         <span className="it"><i className="sw hit" /> richtig (±50 Cent)</span>
@@ -273,12 +276,33 @@ export default function PracticeScreen() {
           {meta
             ? <div className="muted">{meta.name}</div>
             : <label className="btn small">Aufnahme wählen<input type="file" accept="audio/*,.mp3,.m4a,.wav" className="sr" onChange={(e) => void pickFile(e.target.files?.[0])} /></label>}
-          {rec.source !== 'synth' && <div className="muted">Kopfhörer nötig, sonst hört das Mikrofon die Aufnahme mit.</div>}
+          {info && p.audio.state === 'loading' && <div className="muted" role="status">Aufnahme wird geladen …</div>}
+          {info && p.audio.state === 'error' && <div className="warn-text" role="alert">{p.audio.msg} <button type="button" className="btn small" onClick={() => void practice.ensureAudio(true)}>Erneut laden</button></div>}
+          {!info && !meta && (song.chords?.length ?? 0) > 0 && st.pianoOn && <div className="muted">Ohne Aufnahme spielt ein Klavier die Akkorde.</div>}
+          {rec.source !== 'synth' && <div className="muted">{st.echoSuppress ? 'Echo-Unterdrückung ist an.' : 'Kopfhörer nötig, sonst hört das Mikrofon die Aufnahme mit.'}</div>}
           {recErr && <div className="warn-text" role="alert">{recErr}</div>}
         </div>
       </div>
 
       <div className="more">
+        <section>
+          <h3>Ansicht und Begleitung</h3>
+          <div className="recgrid">
+            <div className="fieldlab">
+              <span className="label">Lesansicht</span>
+              <div className="seg">
+                {([['auto', 'Automatisch'], ['line', 'Zeile'], ['scroll', 'Laufband']] as const).map(([id, t]) => (
+                  <button key={id} type="button" className={st.view === id ? 'on' : ''} aria-pressed={st.view === id} onClick={() => setSettings({ view: id })}>{t}</button>
+                ))}
+              </div>
+              <span className="muted">Zeile: etwa vier Takte stehen, ein Cursor läuft, dann wird umgeblättert. Automatisch: Zeile ab Tempo 120.</span>
+            </div>
+            <label className="chk"><input type="checkbox" checked={st.pianoOn} onChange={(e) => setSettings({ pianoOn: e.target.checked })} /> Klavier aus den Akkorden (wenn es keine Aufnahme gibt)</label>
+            <Slider label="Lautstärke Klavier" value={st.pianoVol} min={0} max={1} step={0.01} text={`${Math.round(st.pianoVol * 100)} %`} onChange={(v) => { setSettings({ pianoVol: v }); practice.player?.setPianoVolume(v) }} />
+            <label className="chk"><input type="checkbox" checked={st.echoSuppress} disabled={running} onChange={(e) => setSettings({ echoSuppress: e.target.checked })} /> Echo unterdrücken (für Lautsprecher; mit Kopfhörern aus lassen)</label>
+          </div>
+        </section>
+
         <section>
           <h3>Mixer</h3>
           <ul className="mix">
@@ -319,24 +343,29 @@ export default function PracticeScreen() {
         </section>
 
         <section>
-          <h3>Eigene Aufnahme</h3>
+          <h3>{info ? 'Aufnahme vom Pi' : 'Eigene Aufnahme'}</h3>
           {!meta ? (
             <div className="row" style={{ gap: 16 }}>
               <label className="btn">Datei wählen (mp3, m4a, wav)<input type="file" accept="audio/*,.mp3,.m4a,.wav" className="sr" onChange={(e) => void pickFile(e.target.files?.[0])} /></label>
-              <span className="muted">Bleibt nur in diesem Browser gespeichert, wird nicht synchronisiert.</span>
+              <span className="muted">Nur als Ausweichlösung: bleibt nur in diesem Browser, wird nicht synchronisiert.</span>
             </div>
           ) : (
             <>
               <div className="recgrid">
                 <Slider label="Lautstärke Synthesizer" value={rec.synthVol} min={0} max={1} step={0.01} text={`${Math.round(rec.synthVol * 100)} %`} onChange={(v) => setRec({ synthVol: v })} />
                 <Slider label="Lautstärke Aufnahme" value={rec.recVol} min={0} max={1} step={0.01} text={`${Math.round(rec.recVol * 100)} %`} onChange={(v) => setRec({ recVol: v })} />
-                <Slider label="Startversatz" value={rec.offsetMs} min={-2000} max={30000} step={10} text={`${rec.offsetMs} ms`} onChange={(v) => setRec({ offsetMs: v })} />
-                <Slider label="Tempo der Aufnahme (Faktor)" value={rec.tempoFactor} min={0.5} max={1.5} step={0.005} text={`${rec.tempoFactor.toFixed(3)} · ${(song.tempo_bpm * rec.tempoFactor).toFixed(1)} bpm`} onChange={(v) => setRec({ tempoFactor: v })} />
+                {info && transpose !== 0 && (
+                  <label className="chk"><input type="checkbox" checked={!!rec.originalKey} disabled={running} onChange={(e) => setRec({ originalKey: e.target.checked })} /> Originaltonart ({transpose > 0 ? '+' : ''}{transpose} Halbtöne: Aufnahme unverändert, Synthesizer und Auswertung gehen mit)</label>
+                )}
+                {!info?.timemap?.length && <Slider label="Startversatz" value={rec.offsetMs} min={-2000} max={30000} step={10} text={`${rec.offsetMs} ms`} onChange={(v) => setRec({ offsetMs: v })} />}
+                {!info?.timemap?.length && <Slider label="Tempo der Aufnahme (Faktor)" value={rec.tempoFactor} min={0.5} max={1.5} step={0.005} text={`${rec.tempoFactor.toFixed(3)} · ${(song.tempo_bpm * rec.tempoFactor).toFixed(1)} bpm`} onChange={(v) => setRec({ tempoFactor: v })} />}
               </div>
               <div className="row" style={{ gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
-                <button type="button" className="btn small" disabled={running} onClick={() => setShowTap(true)}>Takt 1 antippen</button>
-                <button type="button" className="btn small" disabled={running} onClick={() => void practice.removeRecording()}>Aufnahme entfernen</button>
-                <span className="muted">{meta.name} · {(meta.size / 1048576).toFixed(1)} MB · nur lokal. Wird im Übungstempo gedehnt, die Tonhöhe bleibt.</span>
+                {!info?.timemap?.length && <button type="button" className="btn small" disabled={running} onClick={() => setShowTap(true)}>Takt 1 antippen</button>}
+                {!info && <button type="button" className="btn small" disabled={running} onClick={() => void practice.removeRecording()}>Aufnahme entfernen</button>}
+                <span className="muted">
+                  {meta.name} · {(meta.size / 1048576).toFixed(1)} MB{info ? ` · ${info.timemap?.length ? `Takte der Aufnahme zugeordnet (${info.timemap.length})` : 'noch ohne Taktzuordnung: „Takt 1 antippen“'}` : ' · nur lokal'}. Wird im Übungstempo gedehnt, die Tonhöhe bleibt.
+                </span>
               </div>
             </>
           )}
