@@ -257,3 +257,13 @@ td { font-variant-numeric: tabular-nums; }
   .keys { grid-template-columns: 90px 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important; } }
+
+/* Nachträge */
+.setgrid .fieldlab { align-items: stretch; }
+.setgrid .fieldlab input[type='url'], .setgrid .fieldlab input:not([type]), .setgrid .fieldlab input[type='text'] { width: 100%; }
+.setgrid .seg { align-self: flex-start; }
+label.btn:focus-within { outline: 3px solid var(--drift); outline-offset: 2px; }
+.recgrid .fieldlab input[type='text'] { width: 100%; }
+@media (max-width: 1000px) {
+  .top .l { gap: 20px; padding-left: 16px; } .tab { padding: 0 12px; } .status { margin-right: 16px; max-width: 190px; text-align: right; }
+}

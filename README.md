@@ -61,7 +61,7 @@ Sitzung, bei „wieder online“ und per Klick auf den Status oben rechts. Statu
 1. **Lieder**: Übepläne von Claude stehen oben (Schwerpunkt-Takte, Stufe, Ziel-Tempo; „Üben“ übernimmt sie). Pro Lied: Prüfstatus (`entwurf`/`geprueft`),
    Prüfbericht, „MusicXML herunterladen“ (zum Kontrollieren in MuseScore), eigene Stimme wählen (wird zu TESS geschickt), Lied löschen.
 2. **Üben**: Abschnitt (Ganzes Lied, Studierbuchstaben, freie Takte, Schleife), Stufe 1–6, Tempo (40–100 % und absolute bpm), Metronom
-   (aus / alle Viertel / nur 2 und 4), 1 Takt Einzählen, Mixer je Stimme (Lautstärke, Mute, Solo, Panorama), Rückmeldung (`live`, `traffic_light`, `summary_only`).
+   (aus / alle Viertel / nur 2 und 4), 1 Takt Einzählen, Fassung/Ablauf, eigene Aufnahme als Begleitung, Mixer je Stimme (Lautstärke, Mute, Solo, Panorama), Rückmeldung (`live`, `traffic_light`, `summary_only`).
 3. **Verlauf**: Übezeit pro Woche, Tempo, Trefferquote je Abschnitt, Sitzungen (löschbar).
 4. **Einstellungen**: Verbindung, Mikrofon/Latenz, Farbschema (hell/dunkel/System).
 
@@ -96,7 +96,19 @@ Eine Sitzung wird nur gespeichert, wenn tatsächlich Töne erkannt wurden (Mikro
   und misst, wann das Mikrofon sie hört (geht nur, wenn der Klick das Mikrofon erreicht, z. B. über Lautsprecher).
 - **Synth-Klänge** selbst gebaut (`src/audio/timbres.ts`), keine Samples/CDNs: eine `PeriodicWave` je Stimme; Sopran weich mit Vibrato, Alt dreieckig, Tenor hohl
   (ungerade Obertöne), Bass obertonreich, damit er auch auf kleinen Lautsprechern klar erkennbar bleibt. Tone.js wird nicht gebraucht (Lookahead-Scheduler in `src/audio/player.ts`).
-- **Wiederholungen** (`structure`: repeat, volta, coda …) werden in v1 ignoriert; das Lied läuft linear von Takt 1 bis zum letzten Takt. Schleifen gehen über Studierbuchstaben oder freie Takte.
+- **Wiederholungen und Ablauf** (`src/music/flow.ts`, rein und getestet): Aus `structure` (repeat-start/-end, volta, segno, coda, to-coda, ds-al-coda, fine) wird die Spielfolge
+  (Liste gedruckter Takte) berechnet. Wiederholung ohne Anfangszeichen geht zum Liedanfang, mehrere Klammern werden unterstützt. Ist die Struktur unstimmig, läuft das Lied
+  linear, und die Liedprüfung zeigt eine Warnung. Player, Notenband, Mikrofon-Bewertung und Auswertung arbeiten auf der Spielfolge (virtuelle Zeit: Folgetakt k beginnt bei k·Takt).
+  Pro Lied gibt es eine „Fassung“ (nur lokal, IndexedDB): Takte weglassen, eigener Ablauf wie „10-30, 39-61“, optional „Pausen der eigenen Stimme kürzen“.
+- **Notenansicht** (`src/notation/`, `src/ui/NotationView.tsx`): eigener Canvas-Renderer mit SMuFL-Glyphen (Bravura), alle Stimmen mit Schlüssel, Vorzeichen, Taktstrichen, Taktzahlen,
+  Bindebögen und Pausen; geschrieben wird Tenor (`treble_8`) eine Oktave höher als klingend; fehlt eine Tonart im Lied, wird sie aus den Tönen geschätzt. Eigene Stimme groß und getönt,
+  die anderen leise; das Band läuft an einem festen Lesekopf vorbei, es werden nur sichtbare Takte gezeichnet. Treffer, Oktave, Abdriften und nicht gesungen zeigen Farbe und Form.
+  Bekannte Grenzen: Fähnchen statt Balken, keine Warnvorzeichen nach Taktwechsel.
+- **Eigene Aufnahme** (mp3/m4a/wav) als Begleitung: liegt nur in IndexedDB dieses Browsers, wird weder synchronisiert noch ins Repo geschrieben. Quelle Synthesizer, Aufnahme oder
+  beides mit Lautstärken, Startversatz (ms), Tempofaktor und „Takt 1 antippen“ (schätzt Versatz und Tempo). Im Übungstempo wird die Aufnahme tonhöhentreu gedehnt (eigenes WSOLA);
+  ändert man das Tempo mitten im Lauf, ändert sich bis zum nächsten Start die Tonhöhe. Die Aufnahme folgt dem notierten Ablauf; mit Kopfhörern üben, sonst hört das Mikrofon sie mit.
+- **Schriften** selbst ausgeliefert (`@fontsource`): Archivo, Martian Mono und Bravura, alle SIL OFL, Lizenztexte in `public/licenses/`. Vite bettet keine Schriften ein
+  (`assetsInlineLimit: 0`), weil die CSP kein `data:` erlaubt.
 - **Zeitachse**: Positionen in Viertelnoten; `beat`/`dur` des Vertrags sind schon Viertel. Bindungen (`tie`) werden stimmenweise zusammengefasst, `kind: clap` wird ein Klick und nicht bewertet.
   Fermaten werden wie im Vertrag ignoriert.
 - **Drift-Erkennung** (`src/scoring/drift.ts`, rein): Pro gesungener Note wird die Tonklasse (oktavgefaltet, ±50 Cent) mit allen Stimmen verglichen. Passt sie zu genau einer fremden
@@ -116,6 +128,7 @@ src/music/     Zeitachse (Takte/Beats → Sekunden, Bindungen, Abschnitte), Stuf
 src/audio/     Player (Web Audio, Mixer, Metronom, Schleife), Klänge, Mikrofon + pitchy
 src/scoring/   Tonhöhen-Aufbereitung, Notenbewertung, Drift-Erkennung, Auswertung/Sitzung, Fortschritt (alles rein)
 src/session/   Übe-Steuerung (verbindet Player, Mikrofon, Auswertung, Sitzung)
+src/notation/  Notenlayout (Tonhöhe, Schlüssel, Vorzeichen), SMuFL-Glyphen, Canvas-Renderer
 src/ui/        Bildschirme, Notenansicht (Canvas), Einstellungen
 tests/         Vitest (Zeitachse, Bindungen, Stufen, Bewertung, Drift, Sync-Motor, Signatur, Player-Ereignisse, Fortschritt)
 ```

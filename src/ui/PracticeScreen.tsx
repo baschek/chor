@@ -32,7 +32,7 @@ function isTyping(t: EventTarget | null, key: string): boolean {
 }
 
 /** Aktueller Takt und Durchgang, getaktet aus dem Player gelesen (kein React-Rendern je Frame). */
-function useBarLabel(running: boolean): string {
+function useBarLabel(running: boolean, k0: number, seq: number[]): string {
   const [txt, setTxt] = useState('')
   useEffect(() => {
     const upd = () => {
@@ -43,7 +43,7 @@ function useBarLabel(running: boolean): string {
     if (!running) return
     const id = window.setInterval(upd, 120)
     return () => window.clearInterval(id)
-  }, [running])
+  }, [running, k0, seq])
   return txt
 }
 
@@ -111,7 +111,7 @@ export default function PracticeScreen() {
   const [showTap, setShowTap] = useState(false)
   const [recErr, setRecErr] = useState<string | null>(null)
   const running = p.phase === 'running'
-  const barLabel = useBarLabel(running)
+  const barLabel = useBarLabel(running, p.k0, p.seq)
 
   const songs = repo.list('song').sort((a, b) => a.data.title.localeCompare(b.data.title, 'de'))
   const doc = ui.practiceSongId ? repo.get('song', ui.practiceSongId) : undefined
@@ -146,20 +146,22 @@ export default function PracticeScreen() {
     const onKey = (e: KeyboardEvent) => {
       if (showTap || showHeadphones || askMelody !== null) return
       if (isTyping(e.target, e.key) || e.ctrlKey || e.metaKey || e.altKey) return
-      if ((e.target as HTMLElement | null)?.tagName === 'BUTTON' && e.key === ' ') return
       if (e.key === ' ') { e.preventDefault(); toggle() }
       else if (e.key === 'ArrowRight') { e.preventDefault(); stepSection(1) }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); stepSection(-1) }
       else if (/^[1-6]$/.test(e.key)) chooseStage(Number(e.key) as Stage)
     }
+    // Leertaste auf einem fokussierten Knopf würde beim Loslassen zusätzlich klicken
+    const onUp = (e: KeyboardEvent) => { if (e.key === ' ' && !showTap && !showHeadphones && askMelody === null && !isTyping(e.target, e.key) && (e.target as HTMLElement | null)?.tagName === 'BUTTON') e.preventDefault() }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keyup', onUp)
+    return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('keyup', onUp) }
   })
 
   if (!song || !doc) return <div className="page"><div className="pagehead"><h1>Üben</h1></div><p className="muted">Wähle zuerst ein Lied unter „Lieder“.</p></div>
 
   if (p.phase === 'result' && p.result) {
-    return <div className="page"><ResultScreen song={song} result={p.result} fromBar={p.fromBar} toBar={p.toBar} /></div>
+    return <ResultScreen song={song} result={p.result} fromBar={p.fromBar} toBar={p.toBar} />
   }
 
   const bars = song.bars
