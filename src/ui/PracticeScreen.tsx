@@ -280,6 +280,7 @@ export default function PracticeScreen() {
           {info && p.audio.state === 'loading' && <div className="muted" role="status">Aufnahme wird geladen …</div>}
           {info && p.audio.state === 'error' && <div className="warn-text" role="alert">{p.audio.msg} <button type="button" className="btn small" onClick={() => void practice.ensureAudio(true)}>Erneut laden</button></div>}
           {!info && !meta && (song.chords?.length ?? 0) > 0 && st.pianoOn && <div className="muted">Ohne Aufnahme spielt ein Klavier die Akkorde.</div>}
+          {info?.timemap?.length && rec.source !== 'synth' ? <div className="muted">Die Aufnahme läuft in ihrem eigenen Tempo; die Noten folgen ihr.</div> : null}
           {rec.source !== 'synth' && <div className="muted">{st.echoSuppress ? 'Echo-Unterdrückung ist an.' : 'Kopfhörer nötig, sonst hört das Mikrofon die Aufnahme mit.'}</div>}
           {recErr && <div className="warn-text" role="alert">{recErr}</div>}
         </div>

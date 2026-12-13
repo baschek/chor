@@ -4,7 +4,8 @@ import { useSyncExternalStore } from 'react'
 import { Mic } from '../audio/mic'
 import { Player, type MetronomeMode } from '../audio/player'
 import { buildRunBuffers, DEFAULT_REC, planRuns, type RecRun, type RecSettings, type RunBuffer } from '../audio/recording'
-import { barSpans, pitchFactor, planTimemapRuns } from '../audio/timemap'
+import { barSpans, pitchFactor, planTimemapRuns, tempoDurations } from '../audio/timemap'
+import { makeTempoMap, speedFor } from '../audio/tempomap'
 import { deleteRecording, getAudio, getPref, loadRecording, putAudio, recordingMeta, saveRecording, setPref } from '../data/local'
 import { buildPianoEvents } from '../music/piano'
 import { DEFAULT_FLOW, passInfo, resolveFlow, sliceFor, type FlowSetting } from '../music/flow'
@@ -278,6 +279,7 @@ class Practice {
     const song = this.song
     player.pitchOffset = 0
     player.setGaps([])
+    if (!player.playing) player.setTempoMap(null)
     const none = () => { player.setRecording(null); player.setSources(1, 0); return false }
     if (rs.source === 'synth' || !song || !this.snap.songId || !this.hasRecording()) return none()
     const raw = await this.ensureRaw()
@@ -290,14 +292,20 @@ class Practice {
     const pitch = info ? pitchFactor(transpose, original) : 1
     let runs: RecRun[]
     let gaps: number[] = []
+    // Modus B (Aufnahme vom Pi mit timemap): Zeitachse folgt den echten Taktzeiten, die ganze Aufnahme läuft mit einheitlichem Tempofaktor
+    const natural = !!info?.timemap?.length
+    const speed = speedFor(s.bpm, song.tempo_bpm)
     if (info?.timemap?.length) {
-      const plan = planTimemapRuns(s.seq, this.auto, barSpans(info.timemap, info.end), s.k0, s.k1, bpb)
+      const spans = barSpans(info.timemap, info.end)
+      const plan = planTimemapRuns(s.seq, this.auto, spans, s.k0, s.k1, bpb, true)
       runs = plan.runs; gaps = plan.gaps
+      if (!player.playing) player.setTempoMap(makeTempoMap(tempoDurations(s.seq, this.auto, spans, bpb, song.tempo_bpm), bpb))
     } else runs = planRuns(s.seq, this.auto, s.k0, s.k1, bpb, song.tempo_bpm, rs)
-    const key = `${s.songId}|${info?.sha256 ?? 'local'}|${s.seq.join(',')}|${s.k0}-${s.k1}|${rs.offsetMs}|${rs.tempoFactor}|${s.bpm}|${pitch.toFixed(4)}`
+    const tempoKey = natural ? `B${speed.toFixed(4)}` : `${rs.offsetMs}|${rs.tempoFactor}|${s.bpm}`
+    const key = `${s.songId}|${info?.sha256 ?? 'local'}|${s.seq.join(',')}|${s.k0}-${s.k1}|${tempoKey}|${pitch.toFixed(4)}`
     let buffers = this.runCache?.key === key ? this.runCache.buffers : null
     if (!buffers) {
-      const rateOf = (r: RecRun) => (r.secPerBeat * s.bpm) / 60 // Dateisekunden je gespielter Sekunde (< 1 = langsamer üben)
+      const rateOf = natural ? (): number => speed : (r: RecRun) => (r.secPerBeat * s.bpm) / 60 // Dateisekunden je gespielter Sekunde (< 1 = langsamer üben)
       if (runs.some((r) => Math.abs(rateOf(r) / pitch - 1) > 0.004)) { this.set({ recMsg: 'Aufnahme wird auf das Übungstempo gedehnt …' }); await new Promise((r) => setTimeout(r, 30)) }
       buffers = buildRunBuffers(player.ctx, raw, runs, rateOf, pitch)
       this.runCache = { key, buffers }
@@ -441,8 +449,10 @@ class Practice {
   private liveAnalyze() {
     const p = this.player
     if (!p || !this.song) return
-    const grace = 0.1 * p.bpm / 60 // 100 ms nach Notenende abwarten
-    const segs = p.segments.map((s, i, a) => (i === a.length - 1 ? { ...s, beatEnd: Math.min(s.beatEnd, Math.max(s.beatStart, p.currentBeat - grace)) } : s))
+    // 100 ms nach Notenende abwarten: Segmente des laufenden Durchlaufs (mit Tempokarte vorab je Takt angelegt) enden dort
+    const cut = p.beatAt(p.ctx.currentTime - 0.1)
+    const pass = p.segments[p.segments.length - 1]?.pass
+    const segs = p.segments.map((s) => (s.pass === pass ? { ...s, beatEnd: Math.min(s.beatEnd, Math.max(s.beatStart, cut)) } : s)).filter((s) => s.beatEnd > s.beatStart)
     if (!this.mic) { this.set({ countingIn: p.countingIn }); return }
     const frames = this.voicedFrames()
     this.analysis = analyzeRun(this.song, this.snap.voice, segs, frames, { frameDt: 1 / 60 }, {}, this.snap.seq)
@@ -479,7 +489,7 @@ class Practice {
       const dur = (Date.now() - this.startMs) / 1000
       const data = buildSession(song, {
         song_id: s.songId ?? '', voice: s.voice, started_at: this.startedAt, duration_s: dur, from_bar: s.fromBar, to_bar: s.toBar,
-        stage: s.stage ?? undefined, feedback: this.feedback, device: 'Chor-PWA',
+        stage: s.stage ?? undefined, feedback: this.feedback, device: 'Chor-PWA', tempo_bpm: s.bpm,
       }, segments, analysis)
       const voiced = (data.hit ?? 0) + (data.octave ?? 0) + (data.wrong ?? 0)
       const ok = (data.notes_scored ?? 0) > 0 && voiced > 0 && dur >= 3
