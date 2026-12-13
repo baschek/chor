@@ -65,7 +65,7 @@ export default function ProgressScreen() {
             <h4>Sitzungen</h4>
             <div className="tablewrap">
               <table>
-                <thead><tr><th>Datum</th><th>Stimme</th><th>Takte</th><th>Tempo</th><th>Stufe</th><th>Dauer</th><th>Treffer</th><th>Drift</th><th /></tr></thead>
+                <thead><tr><th>Datum</th><th>Stimme</th><th>Takte</th><th>Tempo</th><th>Stufe</th><th>Dauer</th><th>Treffer</th><th>knapp</th><th>Toleranz</th><th>Drift</th><th /></tr></thead>
                 <tbody>
                   {mine.map((s) => (
                     <tr key={s.id}>
@@ -76,6 +76,8 @@ export default function ProgressScreen() {
                       <td>{s.data.stage ?? '–'}</td>
                       <td>{minutes(s.data.duration_s)}</td>
                       <td>{percent(hitRatio(s.data))}</td>
+                      <td>{s.data.near ?? 0}</td>
+                      <td>±{s.data.tolerance_cents ?? 50}</td>
                       <td>{s.data.drift?.length ?? 0}</td>
                       <td><button type="button" className="btn small" onClick={() => remove(s)}>Löschen</button></td>
                     </tr>

@@ -16,6 +16,7 @@ import { analyzeRun, buildSession, weakestBars, type Analysis, type RunSegment, 
 import { estimateLatency, filterFrames, fixOctaves, medianSmooth, rangeForVoice, resampleLine, type PitchFrame, type VoicedFrame } from '../scoring/pitch-track'
 import { buildSeqTimes, buildTrace } from '../scoring/trace'
 import { getSettings } from '../settings'
+import { toleranceFor, toleranceInfo, type Tolerance, type ToleranceInfo, type ToleranceSetting } from '../scoring/tolerance'
 
 /** Klarheit, ab der ein Ton gilt; einmal erkannt, bleibt er bis ca. 0,6 erhalten (Hysterese in filterFrames). */
 export const MIN_CLARITY = 0.75
@@ -29,6 +30,8 @@ export interface ResultView {
   analysis: Analysis
   segments: RunSegment[]
   hitRatio: number | null
+  /** Neue Toleranz (Cent), wenn diese Sitzung den Aufstieg zur engeren Stufe ausgelöst hat */
+  promotedTo?: number
   /** Spielfolge (gedruckte Takte in Spielreihenfolge) dieses Durchlaufs, für die Auswertung je Durchgang */
   seq: number[]
 }
@@ -60,6 +63,7 @@ export interface PracticeSnapshot {
   driftVoice: string | null
   scored: number
   hits: number
+  nears: number
   countingIn: boolean
   result: ResultView | null
   calibrating: boolean
@@ -67,7 +71,7 @@ export interface PracticeSnapshot {
 
 const INITIAL: PracticeSnapshot = {
   phase: 'idle', songId: null, voice: 'B', fromBar: 1, toBar: 1, seq: [], k0: 0, k1: 0, flowWarnings: [], recMsg: null, audio: { state: 'none', msg: null }, loop: false, countIn: true, metronome: 'off', bpm: 100, stage: 1,
-  mix: {}, micState: 'off', micError: null, driftVoice: null, scored: 0, hits: 0, countingIn: false, result: null, calibrating: false,
+  mix: {}, micState: 'off', micError: null, driftVoice: null, scored: 0, hits: 0, nears: 0, countingIn: false, result: null, calibrating: false,
 }
 
 class Practice {
@@ -97,6 +101,21 @@ class Practice {
   private runCache: { key: string; buffers: RunBuffer[] } | null = null
   private preview: { src: AudioBufferSourceNode; startCtx: number } | null = null
   onSession?: (d: SessionData, songId: string) => void
+  /** Bisherige Sitzungen (von main.tsx gesetzt) für die automatische Toleranz */
+  sessionSource?: () => SessionData[]
+  /** Toleranz (Cent) des laufenden Durchlaufs, beim Start festgelegt */
+  private tol = 50
+
+  // --- Toleranz je Lied ---
+  toleranceSetting(): ToleranceSetting { return getPref<ToleranceSetting>(`tol:${this.snap.songId}`, {}) }
+  setToleranceSetting(p: ToleranceSetting) {
+    if (!this.snap.songId) return
+    setPref(`tol:${this.snap.songId}`, { ...this.toleranceSetting(), ...p })
+  }
+  /** „zurücksetzen“: automatisch, zurück auf ±50 Cent; nur Sitzungen ab jetzt zählen. */
+  resetTolerance() { this.setToleranceSetting({ mode: 'auto', resetAt: new Date().toISOString() }) }
+  toleranceInfo(): ToleranceInfo { return toleranceInfo(this.sessionSource?.() ?? [], this.snap.songId ?? '', this.toleranceSetting()) }
+  chooseTolerance(m: 'auto' | Tolerance) { this.setToleranceSetting({ mode: m }) }
 
   subscribe = (l: () => void) => { this.listeners.add(l); return () => { this.listeners.delete(l) } }
   getSnapshot = () => this.snap
@@ -390,6 +409,7 @@ class Practice {
     const song = this.song
     const st = getSettings()
     this.feedback = feedback
+    this.tol = toleranceFor(this.sessionSource?.() ?? [], this.snap.songId ?? '', this.toleranceSetting())
     const player = this.ensurePlayer()
     await player.ctx.resume()
     this.stopPreview()
@@ -412,7 +432,7 @@ class Practice {
     }
     this.startedAt = new Date().toISOString()
     this.startMs = Date.now()
-    this.set({ phase: 'running', result: null, micState, micError, driftVoice: null, scored: 0, hits: 0 })
+    this.set({ phase: 'running', result: null, micState, micError, driftVoice: null, scored: 0, hits: 0, nears: 0 })
     const s = this.snap
     this.traceOrigin = player.ctx.currentTime
     player.start({ sequence: s.seq, k0: s.k0, k1: s.k1, loop: s.loop, countIn: s.countIn, metronome: s.metronome, piano }, s.bpm)
@@ -455,11 +475,12 @@ class Practice {
     const segs = p.segments.map((s) => (s.pass === pass ? { ...s, beatEnd: Math.min(s.beatEnd, Math.max(s.beatStart, cut)) } : s)).filter((s) => s.beatEnd > s.beatStart)
     if (!this.mic) { this.set({ countingIn: p.countingIn }); return }
     const frames = this.voicedFrames()
-    this.analysis = analyzeRun(this.song, this.snap.voice, segs, frames, { frameDt: 1 / 60 }, {}, this.snap.seq)
+    this.analysis = analyzeRun(this.song, this.snap.voice, segs, frames, { frameDt: 1 / 60, toleranceCents: this.tol }, {}, this.snap.seq)
     const hits = this.analysis.notes.filter((n) => n.score.status === 'hit').length
     const active = this.analysis.drift.active
     const driftVoice = this.feedback === 'live' && active ? (this.song.voices.find((v) => v.id === active.toVoice)?.name ?? active.toVoice) : null
-    this.set({ scored: this.analysis.notes.length, hits, driftVoice, countingIn: p.countingIn })
+    const nears = this.analysis.notes.filter((n) => n.score.status === 'near').length
+    this.set({ scored: this.analysis.notes.length, hits, nears, driftVoice, countingIn: p.countingIn })
   }
 
   /** Halbtöne, um die in der Originaltonart höher gesungen wird (sonst 0). */
@@ -484,14 +505,14 @@ class Practice {
     const withMic = this.snap.micState === 'on'
     if (withMic) {
       const frames = this.voicedFrames()
-      const analysis = analyzeRun(song, this.snap.voice, segments, frames, { frameDt: 1 / 60 }, {}, this.snap.seq)
+      const analysis = analyzeRun(song, this.snap.voice, segments, frames, { frameDt: 1 / 60, toleranceCents: this.tol }, {}, this.snap.seq)
       const s = this.snap
       const dur = (Date.now() - this.startMs) / 1000
       const data = buildSession(song, {
         song_id: s.songId ?? '', voice: s.voice, started_at: this.startedAt, duration_s: dur, from_bar: s.fromBar, to_bar: s.toBar,
-        stage: s.stage ?? undefined, feedback: this.feedback, device: 'Chor-PWA', tempo_bpm: s.bpm,
+        stage: s.stage ?? undefined, feedback: this.feedback, device: 'Chor-PWA', tempo_bpm: s.bpm, tolerance_cents: this.tol,
       }, segments, analysis)
-      const voiced = (data.hit ?? 0) + (data.octave ?? 0) + (data.wrong ?? 0)
+      const voiced = (data.hit ?? 0) + (data.near ?? 0) + (data.octave ?? 0) + (data.wrong ?? 0)
       const ok = (data.notes_scored ?? 0) > 0 && voiced > 0 && dur >= 3
       result = {
         session: data, saved: ok, analysis, segments, weakest: weakestBars(data.per_bar ?? []),
@@ -505,7 +526,14 @@ class Practice {
         const st = buildSeqTimes(segments, this.snap.seq, this.barLength, this.traceOrigin)
         if (st.seq_times.length) { data.seq_times = st.seq_times; data.seq_bars = st.seq_bars }
       }
-      if (ok && s.songId) this.onSession?.(data, s.songId)
+      if (ok && s.songId) {
+        const before = this.sessionSource?.() ?? []
+        const set = this.toleranceSetting()
+        const oldT = toleranceFor(before, s.songId, set)
+        const newT = toleranceFor([...before, data], s.songId, set)
+        if (newT < oldT) result.promotedTo = newT
+        this.onSession?.(data, s.songId)
+      }
     } else {
       result = { session: null, saved: false, analysis: { notes: [], drift: { verdicts: [], segments: [], active: null }, observations: [] }, segments, weakest: [], hitRatio: null, seq: this.snap.seq, reason: 'Ohne Mikrofon wird nichts ausgewertet.' }
     }

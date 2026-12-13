@@ -97,12 +97,16 @@ export interface SessionData {
   runs?: number
   notes_scored?: number
   hit?: number
+  /** knapp daneben (Toleranz bis unter 100 Cent); zählt nicht als Treffer */
+  near?: number
   octave?: number
   wrong?: number
   missed?: number
   drift?: DriftEntry[]
   per_bar?: PerBarEntry[]
   device?: string
+  /** Toleranz in Cent, mit der gewertet wurde; fehlt bei alten Sitzungen (= 50) */
+  tolerance_cents?: number
   trace?: TraceData
   /** Startzeit (Sekunden ab Start) und gedruckter Takt je gespieltem Takt */
   seq_times?: number[]

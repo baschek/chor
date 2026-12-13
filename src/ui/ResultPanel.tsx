@@ -36,6 +36,7 @@ function Chart({ notes, bars }: { notes: ScoredNote[]; bars: number[] }) {
                 const st = n.score.status
                 const common = { x: x + 6, y, width: COL - 12, height: BOX }
                 if (st === 'hit') return <rect key={j} {...common} fill="var(--hit)" />
+                if (st === 'near') return <rect key={j} {...common} fill="var(--near)" stroke="var(--ink)" strokeWidth="1" />
                 if (st === 'octave') return <rect key={j} {...common} fill="var(--oct)" stroke="var(--ink)" strokeWidth="1" />
                 if (st === 'wrong') return <rect key={j} {...common} fill="url(#hatch)" stroke="var(--ink)" strokeWidth="1" />
                 return <rect key={j} {...common} fill="none" stroke="var(--grey)" strokeWidth="1.6" strokeDasharray="4 3" />
@@ -77,12 +78,12 @@ function Passes({ notes, seq }: { notes: ScoredNote[]; seq: number[] }) {
           <details key={b} style={{ borderBottom: '1px solid var(--line)', padding: '8px 0' }}>
             <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Takt {b} <span className="mono small grey" style={{ marginLeft: 8 }}>{times.map((t) => `${t}. Mal ${ratio(m.get(t) as ScoredNote[])} %`).join(' · ')}</span></summary>
             <table style={{ marginTop: 8 }}>
-              <thead><tr><th>Mal</th><th>richtig</th><th>Oktave</th><th>falsch</th><th>verpasst</th></tr></thead>
+              <thead><tr><th>Mal</th><th>richtig</th><th>knapp</th><th>Oktave</th><th>falsch</th><th>verpasst</th></tr></thead>
               <tbody>
                 {times.map((t) => {
                   const l = m.get(t) as ScoredNote[]
                   const c = (s: string) => l.filter((n) => n.score.status === s).length
-                  return <tr key={t}><td>{t}.</td><td>{c('hit')}</td><td>{c('octave')}</td><td>{c('wrong')}</td><td>{c('missed')}</td></tr>
+                  return <tr key={t}><td>{t}.</td><td>{c('hit')}</td><td>{c('near')}</td><td>{c('octave')}</td><td>{c('wrong')}</td><td>{c('missed')}</td></tr>
                 })}
               </tbody>
             </table>
@@ -122,7 +123,7 @@ export default function ResultScreen({ song, result, fromBar, toBar }: { song: S
   const w = result.weakest
   // „nochmal“: schwächster Takt und seine Nachbarn im Bereich
   const again = w.length ? { a: Math.max(fromBar, Math.min(...w.map((x) => x.bar))), b: Math.min(toBar, Math.max(...w.map((x) => x.bar)) + (w.length === 1 ? 1 : 0)) } : null
-  const counts = { hit: s.hit ?? 0, octave: s.octave ?? 0, wrong: s.wrong ?? 0, missed: s.missed ?? 0 }
+  const counts = { hit: s.hit ?? 0, near: s.near ?? 0, octave: s.octave ?? 0, wrong: s.wrong ?? 0, missed: s.missed ?? 0 }
   const maxFrom = Math.max(0, kMax - win + 1)
   const wFrom = Math.min(from, maxFrom)
   const shown = Math.min(win, kMax - wFrom + 1)
@@ -136,17 +137,19 @@ export default function ResultScreen({ song, result, fromBar, toBar }: { song: S
             <h2 id="h-res">{song.title}, {fromBar === 1 && toBar === song.bars ? 'ganzes Lied' : `Takt ${fromBar} bis ${toBar}`}</h2>
           </div>
           <p>
-            {counts.hit} von {s.notes_scored} Noten richtig · {s.runs} {s.runs === 1 ? 'Durchlauf' : 'Durchläufe'}<br />
-            {s.stage ? `Stufe ${s.stage} · ` : ''}{Math.round(s.tempo_bpm)} bpm{driftCount ? ` · ${driftCount} Mal in ${driftVoices.length === 1 ? 'die Stimme ' : 'andere Stimmen '}${driftVoices.join(', ')} gerutscht` : ''}
+            {counts.hit} von {s.notes_scored} Noten richtig{counts.near ? `, ${counts.near} knapp daneben` : ''} · {s.runs} {s.runs === 1 ? 'Durchlauf' : 'Durchläufe'}<br />
+            Toleranz ±{s.tolerance_cents ?? 50} Cent · {s.stage ? `Stufe ${s.stage} · ` : ''}{Math.round(s.tempo_bpm)} bpm{driftCount ? ` · ${driftCount} Mal in ${driftVoices.length === 1 ? 'die Stimme ' : 'andere Stimmen '}${driftVoices.join(', ')} gerutscht` : ''}
           </p>
         </div>
       </div>
+      {result.promotedTo !== undefined && <p className="promote" role="status"><b>Geschafft:</b> Toleranz jetzt ±{result.promotedTo} Cent.</p>}
       <div style={{ padding: '18px 0 0' }}>
         <span className="label">Jeder Takt, je Note ein Feld</span>
         <div style={{ marginTop: 10 }}><Chart notes={notes} bars={bars} /></div>
       </div>
       <div className="legend">
-        <span className="it"><i className="sw hit" />richtig {counts.hit}</span>
+        <span className="it"><i className="sw hit" />richtig (±{s.tolerance_cents ?? 50} Cent) {counts.hit}</span>
+        <span className="it"><i className="sw near" />knapp daneben {counts.near}</span>
         <span className="it"><i className="sw oct" />andere Oktave {counts.octave}</span>
         <span className="it"><i className="sw drift" />falsch oder fremde Stimme {counts.wrong}</span>
         <span className="it"><i className="sw miss" />nicht gesungen {counts.missed}</span>

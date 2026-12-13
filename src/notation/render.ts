@@ -10,18 +10,18 @@ import { parseSyllable, placeLyrics, syllableForPass, type Syllable } from './ly
 import { spaceBar, Spacer, type BarSpace, type Need } from './spacing'
 
 export interface Palette {
-  bg: string; ink: string; grey: string; line: string; faint: string; hit: string; octave: string; drift: string; tint: string
+  bg: string; ink: string; grey: string; line: string; faint: string; hit: string; near: string; octave: string; drift: string; tint: string
 }
 export function readPalette(el: HTMLElement): Palette {
   const s = getComputedStyle(el)
   const g = (n: string, d: string) => s.getPropertyValue(n).trim() || d
   return {
     bg: g('--bg', '#F3F3EF'), ink: g('--ink', '#101010'), grey: g('--grey', '#66665F'), line: g('--line', '#CFCFC6'), faint: g('--faint', '#C2C2BA'),
-    hit: g('--hit', '#1F4FE0'), octave: g('--oct', '#F5C400'), drift: g('--drift', '#FF5A1F'), tint: g('--tint', 'rgba(16,16,16,0.05)'),
+    hit: g('--hit', '#1F4FE0'), near: g('--near', '#00A8A0'), octave: g('--oct', '#F5C400'), drift: g('--drift', '#FF5A1F'), tint: g('--tint', 'rgba(16,16,16,0.05)'),
   }
 }
 
-export type ResultStatus = 'hit' | 'octave' | 'wrong' | 'missed'
+export type ResultStatus = 'hit' | 'near' | 'octave' | 'wrong' | 'missed'
 export interface ResultMark { status: ResultStatus; sungMidi: number | null }
 
 export interface Row {
@@ -458,7 +458,7 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
           if (!res) continue
           const x0 = X(n.start + vb.shift)
           const w = Math.max(6, X(n.start + vb.shift + n.dur) - x0 - 3)
-          const col = res.status === 'hit' ? pal.hit : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
+          const col = res.status === 'hit' ? pal.hit : res.status === 'near' ? pal.near : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
           if (res.status !== 'missed') {
             ctx.globalAlpha = 0.2; ctx.fillStyle = col
             ctx.fillRect(x0 - 3, row.staffTop - 0.9 * row.sp, w + 3, 4 * row.sp + 1.8 * row.sp)
@@ -467,7 +467,10 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
           const by = row.markY
           const bh = Math.max(8, 0.85 * row.sp)
           if (res.status === 'hit') { ctx.fillStyle = pal.hit; ctx.fillRect(x0, by, w, bh) }
-          else if (res.status === 'octave') {
+          else if (res.status === 'near') {
+            ctx.fillStyle = pal.near; ctx.fillRect(x0, by, w, bh)
+            ctx.strokeStyle = pal.ink; ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, by + 0.5, w - 1, bh - 1)
+          } else if (res.status === 'octave') {
             ctx.fillStyle = pal.octave; ctx.fillRect(x0, by, w, bh)
             ctx.strokeStyle = pal.ink; ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, by + 0.5, w - 1, bh - 1)
             if (w >= 16) { ctx.fillStyle = pal.ink; ctx.font = `600 ${Math.round(bh * 0.8)}px ${MONO}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'center'; ctx.fillText('8', x0 + w / 2, by + bh / 2 + 0.5) }
@@ -491,8 +494,8 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
         let outline: string | null = null
         const res = row.own && n.scoreKey ? st.results?.get(resultKey(vb.k, vb.bar, n.scoreKey, bpb)) : undefined
         if (res) {
-          color = res.status === 'hit' ? pal.hit : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
-          if (res.status === 'octave' || res.status === 'wrong') outline = pal.ink
+          color = res.status === 'hit' ? pal.hit : res.status === 'near' ? pal.near : res.status === 'octave' ? pal.octave : res.status === 'wrong' ? pal.drift : pal.grey
+          if (res.status === 'near' || res.status === 'octave' || res.status === 'wrong') outline = pal.ink
         }
         drawNote(ctx, st, row, n, vb.shift, color, outline)
         if (n.tieNext) drawTie(ctx, st, row, n, vb.shift, color)

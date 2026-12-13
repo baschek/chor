@@ -2,7 +2,7 @@
 import type { VoicedFrame } from './pitch-track'
 import { median } from './pitch-track'
 
-export type NoteStatus = 'hit' | 'octave' | 'wrong' | 'missed'
+export type NoteStatus = 'hit' | 'near' | 'octave' | 'wrong' | 'missed'
 
 export interface NoteScore {
   status: NoteStatus
@@ -14,7 +14,7 @@ export interface NoteScore {
 }
 
 export interface ScoreOptions {
-  /** Toleranz in Cent für „richtig“ (Vertrag: ±50) */
+  /** Toleranz in Cent für „richtig“ (Standard ±50, wird mit der Trefferquote enger, siehe tolerance.ts) */
   toleranceCents?: number
   /** Anschwingen am Notenanfang auslassen: min(headSec, headFrac · Dauer) */
   headSec?: number
@@ -32,16 +32,20 @@ export interface ScoreOptions {
 export function foldSemitones(d: number): number { return d - 12 * Math.round(d / 12) }
 export const centsBetween = (sung: number, target: number) => (sung - target) * 100
 
-export function classify(sung: number, target: number, toleranceCents = 50): 'hit' | 'octave' | 'wrong' {
+/** Ab dieser Abweichung (ein Halbton) ist ein Ton „falsch“, davor „knapp daneben“. */
+export const NEAR_LIMIT_CENTS = 100
+
+export function classify(sung: number, target: number, toleranceCents = 50): 'hit' | 'near' | 'octave' | 'wrong' {
   const tol = toleranceCents / 100
   if (Math.abs(sung - target) <= tol) return 'hit'
   if (Math.abs(foldSemitones(sung - target)) <= tol) return 'octave'
+  if (Math.abs(sung - target) < NEAR_LIMIT_CENTS / 100) return 'near'
   return 'wrong'
 }
 
 /**
  * Soll-Note von `startSec` bis `endSec` (Zeit des Spielers, bereits latenzkorrigierte Frames).
- * hit = richtige Tonklasse und Oktave innerhalb ±50 Cent; octave = richtige Tonklasse, andere Oktave;
+ * hit = richtige Tonklasse und Oktave innerhalb der Toleranz (Standard ±50 Cent); near = knapp daneben (Toleranz bis unter 100 Cent, gleiche Oktave); octave = richtige Tonklasse, andere Oktave;
  * wrong = anderer Ton; missed = Stille oder zu wenig klare Frames.
  */
 export function scoreNote(target: number, startSec: number, endSec: number, frames: VoicedFrame[], o: ScoreOptions = {}): NoteScore {

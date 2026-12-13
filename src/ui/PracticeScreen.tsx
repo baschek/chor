@@ -5,6 +5,7 @@ import type { FeedbackMode, SongData, Stage } from '../data/types'
 import { describeFlow } from '../music/flow'
 import { melodyVoiceId, STAGE_TEXT } from '../music/stages'
 import { sectionRanges } from '../music/timeline'
+import { TOLERANCE_STEPS, type Tolerance } from '../scoring/tolerance'
 import { practice, usePractice } from '../session/practice'
 import { rememberedMelody, rememberMelody, setSettings, useSettings } from '../settings'
 import { openPractice } from './actions'
@@ -168,6 +169,8 @@ export default function PracticeScreen() {
   const pct = Math.round((p.bpm / song.tempo_bpm) * 100)
   const mm = melodyVoiceId(song, rememberedMelody(doc.id))
   const flow = practice.flowSetting()
+  const tol = practice.toleranceInfo()
+  const tolSet = practice.toleranceSetting()
   const rec = practice.recSettings()
   const info = practice.serverAudio()
   const meta = info ? { name: info.source ?? 'Aufnahme vom Pi', size: info.bytes } : recordingMeta(doc.id)
@@ -198,13 +201,14 @@ export default function PracticeScreen() {
         </div>
         {running && p.driftVoice
           ? <div className="driftblock" role="status"><b>!</b><span>Du singst gerade {p.driftVoice}, nicht {ownName}.</span></div>
-          : <div className="bar" role="status" aria-live="off">{barLabel}{running && p.micState === 'on' && st.feedback === 'live' && <span className="mono">{p.scored} bewertet · {p.hits} richtig</span>}{p.micError && <span className="warn-text"> {p.micError}</span>}</div>}
+          : <div className="bar" role="status" aria-live="off">{barLabel}{running && p.micState === 'on' && st.feedback === 'live' && <span className="mono">{p.scored} bewertet · {p.hits} richtig{p.nears ? ` · ${p.nears} knapp` : ''}</span>}{p.micError && <span className="warn-text"> {p.micError}</span>}</div>}
       </div>
 
       <NotationView mode="live" song={song} own={p.voice} showOthers={st.showOthers} label={`Notenansicht ${song.title}`} seq={p.seq} k0={p.k0} k1={p.k1} running={running} feedback={st.feedback} view={viewMode} lyricsAll={st.lyricsAll} />
 
       <div className="legend" aria-label="Legende">
-        <span className="it"><i className="sw hit" /> richtig (±50 Cent)</span>
+        <span className="it"><i className="sw hit" /> richtig (±{tol.cents} Cent)</span>
+        <span className="it"><i className="sw near" /> knapp daneben</span>
         <span className="it"><i className="sw oct" /> andere Oktave</span>
         <span className="it"><i className="sw drift" /> falscher Ton</span>
         <span className="it"><i className="sw miss" /> nicht gesungen</span>
@@ -235,6 +239,16 @@ export default function PracticeScreen() {
         <div className="seg">
           {FEEDBACK.map((f) => <button key={f.id} type="button" className={st.feedback === f.id ? 'on' : ''} disabled={running} onClick={() => setSettings({ feedback: f.id })}>{f.label}</button>)}
         </div>
+        <span className="row tolgrp" style={{ gap: 14, flexWrap: 'wrap' }}>
+        <label className="chk">Toleranz
+          <select value={tolSet.mode ?? 'auto'} disabled={running} onChange={(e) => practice.chooseTolerance(e.target.value === 'auto' ? 'auto' : (Number(e.target.value) as Tolerance))} aria-label="Toleranz">
+            <option value="auto">automatisch</option>
+            {TOLERANCE_STEPS.map((t) => <option key={t} value={t}>{t} Cent</option>)}
+          </select>
+        </label>
+        <span className="muted" role="status">{tol.text}</span>
+        <button type="button" className="btn small" disabled={running} onClick={() => practice.resetTolerance()} title="Automatik beginnt wieder bei ±50 Cent; nur neue Sitzungen zählen">zurücksetzen</button>
+        </span>
         <label className="chk"><input type="checkbox" checked={st.useMic} disabled={running} onChange={(e) => setSettings({ useMic: e.target.checked })} /> Mikrofon</label>
         <label className="chk"><input type="checkbox" checked={st.showOthers} onChange={(e) => setSettings({ showOthers: e.target.checked })} /> andere Stimmen</label>
         <label className="chk"><input type="checkbox" checked={st.lyricsAll} disabled={!st.showOthers} onChange={(e) => setSettings({ lyricsAll: e.target.checked })} /> Text bei allen Stimmen</label>

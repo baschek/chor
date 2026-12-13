@@ -16,6 +16,7 @@ async function main() {
   const app = await bootstrap()
   setApp(app)
   practice.onSession = (data) => saveSession(data)
+  practice.sessionSource = () => app.repo.list('session').filter((d) => !d.deleted).map((d) => d.data)
   practice.audioFetch = (id) => app.engine.backend.audio(id)
   const loggedOut = await needsLogin(app)
   setUI({ loggedOut })
