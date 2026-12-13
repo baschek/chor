@@ -99,23 +99,34 @@ export default function NotationView(props: Props) {
       const w = Math.max(280, Math.floor(box.clientWidth))
       const layout = layoutFor(p.song)
       const bpb = layout.bpb
-      const line = p.mode === 'live' && p.view === 'line'
+      let line = p.mode === 'live' && p.view === 'line'
       const base = { showOthers: p.showOthers, seq: p.seq, lyricsAll: !!p.lyricsAll, measure: canvasMeasure(ctx), measureKey: fontsOk ? 'fonts' : 'fallback' }
-      let geo: Geometry
+      let lineGeo: Geometry | null = null
       let preview = false
       if (line) {
         // Zeilenansicht: andere Stimmen klein; die Zeile (und wenn Platz ist, die nächste) passt ohne Scrollen auf den Bildschirm
         const docTop = box.getBoundingClientRect().top + window.scrollY
         const availH = Math.max(240, window.innerHeight - docTop - 8)
-        geo = computeGeometry(layout, p.own, w, { ...base, tight: true, fitBars: 4 })
+        let geo = computeGeometry(layout, p.own, w, { ...base, tight: true, fitBars: 4 })
         if (geo.height > availH) geo = computeGeometry(layout, p.own, w, { ...base, tight: true, fitBars: 4, spOwn: w < 760 ? 8 : 11 })
-        preview = geo.height * 2 <= availH
-      } else geo = computeGeometry(layout, p.own, w, { ...base, fitBars: p.mode === 'static' ? p.bars : undefined })
+        // ein einzelner Takt, der mit Text viel breiter wäre als das Fenster (Handy), würde gestaucht und Silben überlappen: dann Laufband
+        if (p.mode === 'live' && linesFor(geo.space, p.k0, p.k1, w - geo.leftW - 16).some((l) => l.scale < 0.95)) line = false
+        else { preview = geo.height * 2 <= availH; lineGeo = geo }
+      }
+      let geo: Geometry = lineGeo ?? computeGeometry(layout, p.own, w, { ...base, fitBars: p.mode === 'static' ? p.bars : undefined })
+      // statisch: passen die Takte (mit Text) nicht in die Breite (Handy), wird die Fläche breiter und der Rahmen scrollt, statt Silben zu stauchen
+      let cw = w
+      if (p.mode === 'static') {
+        const chrome = geo.leftW + geo.barPad + 24
+        const natural = geo.space.width(p.fromK, p.fromK + p.bars)
+        if (natural > (w - chrome) / 0.95) { cw = Math.ceil(chrome + natural); geo = { ...geo, width: cw } }
+      }
       const totalH = line && preview ? geo.height * 2 : geo.height
       const dpr = window.devicePixelRatio || 1
-      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(totalH * dpr)) {
-        cv.width = Math.round(w * dpr); cv.height = Math.round(totalH * dpr)
+      if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(totalH * dpr)) {
+        cv.width = Math.round(cw * dpr); cv.height = Math.round(totalH * dpr)
         cv.style.height = `${totalH}px`
+        cv.style.width = cw > w ? `${cw}px` : ''
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       if (!hatch) hatch = makeHatch(ctx, pal)
@@ -153,7 +164,7 @@ export default function NotationView(props: Props) {
         const anchorX = geo.leftW + geo.barPad
         const natural = geo.space.width(p.fromK, p.fromK + p.bars)
         st = {
-          geo, pal, layout, song: p.song, seq: p.seq, startBeat, anchorX, showLesekopf: false, hatch, scale: natural > 0 ? (w - geo.leftW - geo.barPad - 24) / natural : 1,
+          geo, pal, layout, song: p.song, seq: p.seq, startBeat, anchorX, showLesekopf: false, hatch, scale: natural > 0 ? (cw - geo.leftW - geo.barPad - 24) / natural : 1,
           range: p.range ? { from: p.range.k0 * bpb, to: (p.range.k1 + 1) * bpb } : undefined,
           results: p.results ? resultMap(p.results) : undefined,
           drifts: p.drifts,
@@ -181,14 +192,20 @@ export default function NotationView(props: Props) {
           ctx.fillStyle = pal.bg; ctx.globalAlpha = 0.45; ctx.fillRect(geo.leftW, 0, w - geo.leftW, geo.height); ctx.globalAlpha = 1
           ctx.restore()
         } else if (preview) { ctx.fillStyle = pal.bg; ctx.fillRect(0, geo.height, w, geo.height) }
-      } else draw(ctx, st)
+      } else {
+        draw(ctx, st)
+        if (p.mode === 'static') { // der Takt nach dem Fenster darf nicht rechts hineinlugen
+          const endX = Math.ceil(st.anchorX + geo.space.width(p.fromK, p.fromK + p.bars) * (st.scale ?? 1) - geo.barPad) + 2
+          if (endX < cw) { ctx.fillStyle = pal.bg; ctx.fillRect(endX, 0, cw - endX, geo.height) }
+        }
+      }
     }
     raf = requestAnimationFrame(tick)
     return () => { cancelAnimationFrame(raf); ro.disconnect(); mo.disconnect(); mq.removeEventListener('change', onMq) }
   }, [fontsOk])
 
   return (
-    <div ref={wrap} className="notation">
+    <div ref={wrap} className="notation" style={props.mode === 'static' ? { overflowX: 'auto' } : undefined}>
       <canvas ref={canvas} role="img" aria-label={props.label} />
     </div>
   )
