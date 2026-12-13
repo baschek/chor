@@ -197,13 +197,17 @@ export function buildRunBuffers(ctx: BaseAudioContext, raw: AudioBuffer, runs: R
 
 export interface RunSlice { buffer: AudioBuffer; /** Liedschlag, ab dem das Stück läuft */ atBeat: number; /** zusätzliche Verzögerung (s) */ lead: number; offset: number; duration: number; rate: number }
 
-/** Stücke der gedehnten Puffer ab Liedschlag `fromBeat` bei `bpm` (Pufferzeit je Schlag = 60/bpm · Abspielrate). Rein. */
-export function runBufferSlices(buffers: RunBuffer[], fromBeat: number, bpm: number): RunSlice[] {
+/**
+ * Stücke der gedehnten Puffer ab Liedschlag `fromBeat` bei `bpm` (Pufferzeit je Schlag = 60/bpm · Abspielrate). Rein.
+ * `elapsedOf(run, v)` = gespielte Sekunden seit Abschnittsbeginn bis Folge-Schlag v; Standard linear mit `bpm`,
+ * mit Tempokarte (Modus B) über die echten Taktzeiten.
+ */
+export function runBufferSlices(buffers: RunBuffer[], fromBeat: number, bpm: number, elapsedOf: (run: RecRun, v: number) => number = (run, v) => ((v - run.vStart) * 60) / bpm): RunSlice[] {
   const out: RunSlice[] = []
   for (const rb of buffers) {
     if (rb.run.vEnd <= fromBeat + 1e-9) continue
     const v = Math.max(rb.run.vStart, fromBeat)
-    const elapsed = ((v - rb.run.vStart) * 60) / bpm
+    const elapsed = elapsedOf(rb.run, v)
     if (elapsed < rb.delay) { out.push({ buffer: rb.buffer, atBeat: v, lead: rb.delay - elapsed, offset: rb.offset, duration: rb.duration, rate: rb.playRate }); continue }
     const cut = (elapsed - rb.delay) * rb.playRate
     if (cut >= rb.duration - 1e-3) continue

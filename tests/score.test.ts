@@ -9,13 +9,32 @@ const frames = (midi: number, from: number, to: number, dt = 1 / 60): VoicedFram
   return o
 }
 
+describe('Knapp daneben', () => {
+  it('liegt zwischen Toleranz und 100 Cent und hängt von der Toleranz ab', () => {
+    expect(scoreNote(48, 0, 1, frames(48.4, 0, 1), { toleranceCents: 35 }).status).toBe('near')
+    expect(scoreNote(48, 0, 1, frames(48.4, 0, 1), { toleranceCents: 50 }).status).toBe('hit')
+    expect(scoreNote(48, 0, 1, frames(48.3, 0, 1), { toleranceCents: 25 }).status).toBe('near')
+    expect(scoreNote(48, 0, 1, frames(48.2, 0, 1), { toleranceCents: 25 }).status).toBe('hit')
+    expect(scoreNote(48, 0, 1, frames(48.99, 0, 1), { toleranceCents: 25 }).status).toBe('near')
+    expect(scoreNote(48, 0, 1, frames(49, 0, 1), { toleranceCents: 25 }).status).toBe('wrong')
+  })
+  it('classify: Oktave hat Vorrang, knapp daneben nur in der Soll-Oktave', () => {
+    expect(classify(60.2, 48, 25)).toBe('octave')
+    expect(classify(60.6, 48, 25)).toBe('wrong')
+    expect(classify(47.5, 48, 25)).toBe('near')
+  })
+})
+
 describe('Bewertung einer Note', () => {
   it('Cent-Abweichung und ±50-Cent-Grenze', () => {
     expect(scoreNote(48, 0, 1, frames(48.3, 0, 1)).status).toBe('hit')
     expect(scoreNote(48, 0, 1, frames(48.3, 0, 1)).cents).toBeCloseTo(30, 5)
     expect(scoreNote(48, 0, 1, frames(47.6, 0, 1)).status).toBe('hit')
-    expect(scoreNote(48, 0, 1, frames(47.4, 0, 1)).status).toBe('wrong')
-    expect(scoreNote(48, 0, 1, frames(48.6, 0, 1)).status).toBe('wrong')
+    expect(scoreNote(48, 0, 1, frames(47.4, 0, 1)).status).toBe('near')
+    expect(scoreNote(48, 0, 1, frames(48.6, 0, 1)).status).toBe('near')
+    expect(scoreNote(48, 0, 1, frames(48.9, 0, 1)).status).toBe('near')
+    expect(scoreNote(48, 0, 1, frames(49.2, 0, 1)).status).toBe('wrong')
+    expect(scoreNote(48, 0, 1, frames(46.9, 0, 1)).status).toBe('wrong')
   })
   it('richtige Tonklasse in falscher Oktave ist „octave“', () => {
     expect(scoreNote(48, 0, 1, frames(60, 0, 1)).status).toBe('octave')
@@ -38,7 +57,8 @@ describe('Bewertung einer Note', () => {
     expect(foldSemitones(12.2)).toBeCloseTo(0.2)
     expect(foldSemitones(-11.9)).toBeCloseTo(0.1)
     expect(classify(48.5, 48)).toBe('hit')
-    expect(classify(48.51, 48)).toBe('wrong')
+    expect(classify(48.51, 48)).toBe('near')
+    expect(classify(49.01, 48)).toBe('wrong')
     expect(classify(60.4, 48, 50)).toBe('octave')
   })
 })

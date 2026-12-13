@@ -4,7 +4,8 @@ import { useSyncExternalStore } from 'react'
 import { Mic } from '../audio/mic'
 import { Player, type MetronomeMode } from '../audio/player'
 import { buildRunBuffers, DEFAULT_REC, planRuns, type RecRun, type RecSettings, type RunBuffer } from '../audio/recording'
-import { barSpans, pitchFactor, planTimemapRuns } from '../audio/timemap'
+import { barSpans, pitchFactor, planTimemapRuns, tempoDurations } from '../audio/timemap'
+import { makeTempoMap, speedFor } from '../audio/tempomap'
 import { deleteRecording, getAudio, getPref, loadRecording, putAudio, recordingMeta, saveRecording, setPref } from '../data/local'
 import { buildPianoEvents } from '../music/piano'
 import { DEFAULT_FLOW, passInfo, resolveFlow, sliceFor, type FlowSetting } from '../music/flow'
@@ -15,6 +16,7 @@ import { analyzeRun, buildSession, weakestBars, type Analysis, type RunSegment, 
 import { estimateLatency, filterFrames, fixOctaves, medianSmooth, rangeForVoice, resampleLine, type PitchFrame, type VoicedFrame } from '../scoring/pitch-track'
 import { buildSeqTimes, buildTrace } from '../scoring/trace'
 import { getSettings } from '../settings'
+import { toleranceFor, toleranceInfo, type Tolerance, type ToleranceInfo, type ToleranceSetting } from '../scoring/tolerance'
 
 /** Klarheit, ab der ein Ton gilt; einmal erkannt, bleibt er bis ca. 0,6 erhalten (Hysterese in filterFrames). */
 export const MIN_CLARITY = 0.75
@@ -28,6 +30,8 @@ export interface ResultView {
   analysis: Analysis
   segments: RunSegment[]
   hitRatio: number | null
+  /** Neue Toleranz (Cent), wenn diese Sitzung den Aufstieg zur engeren Stufe ausgelöst hat */
+  promotedTo?: number
   /** Spielfolge (gedruckte Takte in Spielreihenfolge) dieses Durchlaufs, für die Auswertung je Durchgang */
   seq: number[]
 }
@@ -59,6 +63,7 @@ export interface PracticeSnapshot {
   driftVoice: string | null
   scored: number
   hits: number
+  nears: number
   countingIn: boolean
   result: ResultView | null
   calibrating: boolean
@@ -66,7 +71,7 @@ export interface PracticeSnapshot {
 
 const INITIAL: PracticeSnapshot = {
   phase: 'idle', songId: null, voice: 'B', fromBar: 1, toBar: 1, seq: [], k0: 0, k1: 0, flowWarnings: [], recMsg: null, audio: { state: 'none', msg: null }, loop: false, countIn: true, metronome: 'off', bpm: 100, stage: 1,
-  mix: {}, micState: 'off', micError: null, driftVoice: null, scored: 0, hits: 0, countingIn: false, result: null, calibrating: false,
+  mix: {}, micState: 'off', micError: null, driftVoice: null, scored: 0, hits: 0, nears: 0, countingIn: false, result: null, calibrating: false,
 }
 
 class Practice {
@@ -96,6 +101,21 @@ class Practice {
   private runCache: { key: string; buffers: RunBuffer[] } | null = null
   private preview: { src: AudioBufferSourceNode; startCtx: number } | null = null
   onSession?: (d: SessionData, songId: string) => void
+  /** Bisherige Sitzungen (von main.tsx gesetzt) für die automatische Toleranz */
+  sessionSource?: () => SessionData[]
+  /** Toleranz (Cent) des laufenden Durchlaufs, beim Start festgelegt */
+  private tol = 50
+
+  // --- Toleranz je Lied ---
+  toleranceSetting(): ToleranceSetting { return getPref<ToleranceSetting>(`tol:${this.snap.songId}`, {}) }
+  setToleranceSetting(p: ToleranceSetting) {
+    if (!this.snap.songId) return
+    setPref(`tol:${this.snap.songId}`, { ...this.toleranceSetting(), ...p })
+  }
+  /** „zurücksetzen“: automatisch, zurück auf ±50 Cent; nur Sitzungen ab jetzt zählen. */
+  resetTolerance() { this.setToleranceSetting({ mode: 'auto', resetAt: new Date().toISOString() }) }
+  toleranceInfo(): ToleranceInfo { return toleranceInfo(this.sessionSource?.() ?? [], this.snap.songId ?? '', this.toleranceSetting()) }
+  chooseTolerance(m: 'auto' | Tolerance) { this.setToleranceSetting({ mode: m }) }
 
   subscribe = (l: () => void) => { this.listeners.add(l); return () => { this.listeners.delete(l) } }
   getSnapshot = () => this.snap
@@ -278,6 +298,7 @@ class Practice {
     const song = this.song
     player.pitchOffset = 0
     player.setGaps([])
+    if (!player.playing) player.setTempoMap(null)
     const none = () => { player.setRecording(null); player.setSources(1, 0); return false }
     if (rs.source === 'synth' || !song || !this.snap.songId || !this.hasRecording()) return none()
     const raw = await this.ensureRaw()
@@ -290,14 +311,20 @@ class Practice {
     const pitch = info ? pitchFactor(transpose, original) : 1
     let runs: RecRun[]
     let gaps: number[] = []
+    // Modus B (Aufnahme vom Pi mit timemap): Zeitachse folgt den echten Taktzeiten, die ganze Aufnahme läuft mit einheitlichem Tempofaktor
+    const natural = !!info?.timemap?.length
+    const speed = speedFor(s.bpm, song.tempo_bpm)
     if (info?.timemap?.length) {
-      const plan = planTimemapRuns(s.seq, this.auto, barSpans(info.timemap, info.end), s.k0, s.k1, bpb)
+      const spans = barSpans(info.timemap, info.end)
+      const plan = planTimemapRuns(s.seq, this.auto, spans, s.k0, s.k1, bpb, true)
       runs = plan.runs; gaps = plan.gaps
+      if (!player.playing) player.setTempoMap(makeTempoMap(tempoDurations(s.seq, this.auto, spans, bpb, song.tempo_bpm), bpb))
     } else runs = planRuns(s.seq, this.auto, s.k0, s.k1, bpb, song.tempo_bpm, rs)
-    const key = `${s.songId}|${info?.sha256 ?? 'local'}|${s.seq.join(',')}|${s.k0}-${s.k1}|${rs.offsetMs}|${rs.tempoFactor}|${s.bpm}|${pitch.toFixed(4)}`
+    const tempoKey = natural ? `B${speed.toFixed(4)}` : `${rs.offsetMs}|${rs.tempoFactor}|${s.bpm}`
+    const key = `${s.songId}|${info?.sha256 ?? 'local'}|${s.seq.join(',')}|${s.k0}-${s.k1}|${tempoKey}|${pitch.toFixed(4)}`
     let buffers = this.runCache?.key === key ? this.runCache.buffers : null
     if (!buffers) {
-      const rateOf = (r: RecRun) => (r.secPerBeat * s.bpm) / 60 // Dateisekunden je gespielter Sekunde (< 1 = langsamer üben)
+      const rateOf = natural ? (): number => speed : (r: RecRun) => (r.secPerBeat * s.bpm) / 60 // Dateisekunden je gespielter Sekunde (< 1 = langsamer üben)
       if (runs.some((r) => Math.abs(rateOf(r) / pitch - 1) > 0.004)) { this.set({ recMsg: 'Aufnahme wird auf das Übungstempo gedehnt …' }); await new Promise((r) => setTimeout(r, 30)) }
       buffers = buildRunBuffers(player.ctx, raw, runs, rateOf, pitch)
       this.runCache = { key, buffers }
@@ -382,6 +409,7 @@ class Practice {
     const song = this.song
     const st = getSettings()
     this.feedback = feedback
+    this.tol = toleranceFor(this.sessionSource?.() ?? [], this.snap.songId ?? '', this.toleranceSetting())
     const player = this.ensurePlayer()
     await player.ctx.resume()
     this.stopPreview()
@@ -404,7 +432,7 @@ class Practice {
     }
     this.startedAt = new Date().toISOString()
     this.startMs = Date.now()
-    this.set({ phase: 'running', result: null, micState, micError, driftVoice: null, scored: 0, hits: 0 })
+    this.set({ phase: 'running', result: null, micState, micError, driftVoice: null, scored: 0, hits: 0, nears: 0 })
     const s = this.snap
     this.traceOrigin = player.ctx.currentTime
     player.start({ sequence: s.seq, k0: s.k0, k1: s.k1, loop: s.loop, countIn: s.countIn, metronome: s.metronome, piano }, s.bpm)
@@ -441,15 +469,18 @@ class Practice {
   private liveAnalyze() {
     const p = this.player
     if (!p || !this.song) return
-    const grace = 0.1 * p.bpm / 60 // 100 ms nach Notenende abwarten
-    const segs = p.segments.map((s, i, a) => (i === a.length - 1 ? { ...s, beatEnd: Math.min(s.beatEnd, Math.max(s.beatStart, p.currentBeat - grace)) } : s))
+    // 100 ms nach Notenende abwarten: Segmente des laufenden Durchlaufs (mit Tempokarte vorab je Takt angelegt) enden dort
+    const cut = p.beatAt(p.ctx.currentTime - 0.1)
+    const pass = p.segments[p.segments.length - 1]?.pass
+    const segs = p.segments.map((s) => (s.pass === pass ? { ...s, beatEnd: Math.min(s.beatEnd, Math.max(s.beatStart, cut)) } : s)).filter((s) => s.beatEnd > s.beatStart)
     if (!this.mic) { this.set({ countingIn: p.countingIn }); return }
     const frames = this.voicedFrames()
-    this.analysis = analyzeRun(this.song, this.snap.voice, segs, frames, { frameDt: 1 / 60 }, {}, this.snap.seq)
+    this.analysis = analyzeRun(this.song, this.snap.voice, segs, frames, { frameDt: 1 / 60, toleranceCents: this.tol }, {}, this.snap.seq)
     const hits = this.analysis.notes.filter((n) => n.score.status === 'hit').length
     const active = this.analysis.drift.active
     const driftVoice = this.feedback === 'live' && active ? (this.song.voices.find((v) => v.id === active.toVoice)?.name ?? active.toVoice) : null
-    this.set({ scored: this.analysis.notes.length, hits, driftVoice, countingIn: p.countingIn })
+    const nears = this.analysis.notes.filter((n) => n.score.status === 'near').length
+    this.set({ scored: this.analysis.notes.length, hits, nears, driftVoice, countingIn: p.countingIn })
   }
 
   /** Halbtöne, um die in der Originaltonart höher gesungen wird (sonst 0). */
@@ -474,14 +505,14 @@ class Practice {
     const withMic = this.snap.micState === 'on'
     if (withMic) {
       const frames = this.voicedFrames()
-      const analysis = analyzeRun(song, this.snap.voice, segments, frames, { frameDt: 1 / 60 }, {}, this.snap.seq)
+      const analysis = analyzeRun(song, this.snap.voice, segments, frames, { frameDt: 1 / 60, toleranceCents: this.tol }, {}, this.snap.seq)
       const s = this.snap
       const dur = (Date.now() - this.startMs) / 1000
       const data = buildSession(song, {
         song_id: s.songId ?? '', voice: s.voice, started_at: this.startedAt, duration_s: dur, from_bar: s.fromBar, to_bar: s.toBar,
-        stage: s.stage ?? undefined, feedback: this.feedback, device: 'Chor-PWA',
+        stage: s.stage ?? undefined, feedback: this.feedback, device: 'Chor-PWA', tempo_bpm: s.bpm, tolerance_cents: this.tol,
       }, segments, analysis)
-      const voiced = (data.hit ?? 0) + (data.octave ?? 0) + (data.wrong ?? 0)
+      const voiced = (data.hit ?? 0) + (data.near ?? 0) + (data.octave ?? 0) + (data.wrong ?? 0)
       const ok = (data.notes_scored ?? 0) > 0 && voiced > 0 && dur >= 3
       result = {
         session: data, saved: ok, analysis, segments, weakest: weakestBars(data.per_bar ?? []),
@@ -495,7 +526,14 @@ class Practice {
         const st = buildSeqTimes(segments, this.snap.seq, this.barLength, this.traceOrigin)
         if (st.seq_times.length) { data.seq_times = st.seq_times; data.seq_bars = st.seq_bars }
       }
-      if (ok && s.songId) this.onSession?.(data, s.songId)
+      if (ok && s.songId) {
+        const before = this.sessionSource?.() ?? []
+        const set = this.toleranceSetting()
+        const oldT = toleranceFor(before, s.songId, set)
+        const newT = toleranceFor([...before, data], s.songId, set)
+        if (newT < oldT) result.promotedTo = newT
+        this.onSession?.(data, s.songId)
+      }
     } else {
       result = { session: null, saved: false, analysis: { notes: [], drift: { verdicts: [], segments: [], active: null }, observations: [] }, segments, weakest: [], hitRatio: null, seq: this.snap.seq, reason: 'Ohne Mikrofon wird nichts ausgewertet.' }
     }

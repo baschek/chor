@@ -61,22 +61,36 @@ export function analyzeRun(song: SongData, own: string, segments: RunSegment[], 
   const observations: DriftObservation[] = []
   const passes = new Map<number, { obs: DriftObservation[]; global: number[] }>()
 
+  // Segmente je Takt (Tempokarte) oder je Tempowechsel: lückenlos aneinander anschließende Segmente eines Durchlaufs bilden eine Kette,
+  // damit Noten über die Grenze hinweg bewertet werden (sie gehören zum Segment, in dem sie beginnen).
+  const chainEnd = (si: number) => {
+    let j = si
+    while (j + 1 < segments.length && segments[j + 1].pass === segments[j].pass && Math.abs(segments[j + 1].beatStart - segments[j].beatEnd) < 1e-6) j++
+    return j
+  }
+  const ctxIn = (si: number, last: number, beat: number) => {
+    for (let j = si; j < last; j++) if (beat <= segments[j].beatEnd + 1e-6) return segCtx(segments[j], beat)
+    return segCtx(segments[last], beat)
+  }
   segments.forEach((seg, si) => {
+    const last = chainEnd(si)
+    const limit = segments[last].beatEnd
     const kFirst = Math.max(0, Math.floor(seg.beatStart / bpb + 1e-9))
     const kLast = Math.ceil(seg.beatEnd / bpb - 1e-9) - 1
+    const kLimit = Math.ceil(limit / bpb - 1e-9) - 1
     for (let k = kFirst; k <= kLast; k++) {
       const bar = barAt(k)
       const list = bar === undefined ? undefined : byBar.get(bar)
       if (!list) continue
       let cont = 1
-      while (k + cont <= kLast && barAt(k + cont) === (bar as number) + cont) cont++
+      while (k + cont <= kLimit && barAt(k + cont) === (bar as number) + cont) cont++
       const b0 = ((bar as number) - 1) * bpb
       for (const n of list) {
         const vStart = k * bpb + (n.start - b0)
         const vDur = Math.min(n.dur, b0 + cont * bpb - n.start)
-        if (vStart < seg.beatStart - 1e-6 || vStart + vDur > seg.beatEnd + 1e-6) continue
+        if (vStart < seg.beatStart - 1e-6 || vStart >= seg.beatEnd - 1e-6 || vStart + vDur > limit + 1e-6) continue
         const s = segCtx(seg, vStart)
-        const e = segCtx(seg, vStart + vDur)
+        const e = ctxIn(si, last, vStart + vDur)
         const sc = scoreNote(n.midi as number, s, e, sliceFrames(frames, s, e), so)
         const mid = n.start + n.dur / 2
         const voices: Record<string, number[]> = {}
@@ -117,6 +131,10 @@ export interface SessionMeta {
   stage?: number
   feedback?: SessionData['feedback']
   device?: string
+  /** Übungstempo (bpm); fehlt es, gilt das größte Segment-Tempo */
+  tempo_bpm?: number
+  /** Toleranz in Cent, mit der gewertet wurde */
+  tolerance_cents?: number
 }
 
 const round = (x: number, d = 3) => Math.round(x * 10 ** d) / 10 ** d
@@ -124,7 +142,7 @@ const MAX_DRIFT = 500
 
 /** Fasst Segmente und Analyse zu einem `session`-Dokument nach Vertrag zusammen. */
 export function buildSession(song: SongData, meta: SessionMeta, segments: RunSegment[], a: Analysis): SessionData {
-  const count: Record<NoteStatus, number> = { hit: 0, octave: 0, wrong: 0, missed: 0 }
+  const count: Record<NoteStatus, number> = { hit: 0, near: 0, octave: 0, wrong: 0, missed: 0 }
   const bars = new Map<number, { n: number; hit: number; drifts: number }>()
   for (const s of a.notes) {
     count[s.score.status]++
@@ -146,8 +164,8 @@ export function buildSession(song: SongData, meta: SessionMeta, segments: RunSeg
   const passes = new Set(segments.map((s) => s.pass)).size
   const data: SessionData = {
     song_id: meta.song_id, voice: meta.voice, started_at: meta.started_at, duration_s: Math.max(1, Math.round(meta.duration_s)),
-    tempo_bpm: round(Math.max(1, ...segments.map((s) => s.bpm)), 1),
-    runs: passes, notes_scored: a.notes.length, hit: count.hit, octave: count.octave, wrong: count.wrong, missed: count.missed,
+    tempo_bpm: round(Math.max(1, meta.tempo_bpm ?? Math.max(...segments.map((s) => s.bpm))), 1),
+    runs: passes, notes_scored: a.notes.length, hit: count.hit, near: count.near, octave: count.octave, wrong: count.wrong, missed: count.missed,
     drift, per_bar,
   }
   if (meta.from_bar !== undefined) data.from_bar = meta.from_bar
@@ -155,6 +173,7 @@ export function buildSession(song: SongData, meta: SessionMeta, segments: RunSeg
   if (meta.stage !== undefined) data.stage = meta.stage
   if (meta.feedback) data.feedback = meta.feedback
   if (meta.device) data.device = meta.device
+  if (meta.tolerance_cents !== undefined) data.tolerance_cents = meta.tolerance_cents
   return data
 }
 

@@ -5,6 +5,7 @@ import { beatsPerBar, beatsToSeconds, buildVoiceNotes, meanMidi, midiToHz, type 
 import type { RunSegment } from '../scoring/analyze'
 import type { PianoNote } from '../music/piano'
 import { runBufferSlices, type RecRun, type RunBuffer } from './recording'
+import { speedFor, type TempoMap } from './tempomap'
 import { timbreFor, type Timbre } from './timbres'
 
 export type MetronomeMode = 'off' | 'all' | 'backbeat'
@@ -136,6 +137,8 @@ export class Player {
   private passStart = 0
   private cfg: PlayConfig = { sequence: [1], k0: 0, k1: 0, loop: false, countIn: false, metronome: 'off' }
   private _bpm = 100
+  /** Tempokarte (Modus B): echte Taktzeiten der Aufnahme bei 100 %; null = starres Tempo */
+  private map: TempoMap | null = null
   private pass = 0
   segments: RunSegment[] = []
   playing = false
@@ -225,7 +228,8 @@ export class Player {
   private scheduleRec(fromBeat: number) {
     const plan = this.recPlan
     if (!plan || Math.abs(plan.bpm - this._bpm) > 1e-6) return
-    for (const sl of runBufferSlices(plan.buffers, fromBeat, this._bpm)) this.startRecSource(sl.buffer, this.ctxAt(sl.atBeat) + sl.lead, sl.offset, sl.duration, sl.rate)
+    const elapsedOf = this.map ? (run: RecRun, v: number) => (this.sec(v) - this.sec(run.vStart)) / this.speed : undefined
+    for (const sl of runBufferSlices(plan.buffers, fromBeat, this._bpm, elapsedOf)) this.startRecSource(sl.buffer, this.ctxAt(sl.atBeat) + sl.lead, sl.offset, sl.duration, sl.rate)
   }
 
   // --- Mixer ---
@@ -248,9 +252,51 @@ export class Player {
 
   // --- Tempo und Zeitachse ---
   get bpm() { return this._bpm }
+  /**
+   * Tempokarte setzen (Modus B: Zeitachse folgt den echten Taktzeiten der Aufnahme) oder null (starres Tempo).
+   * Nur wirksam, solange nicht gespielt wird; das Tempo der Wiedergabe ist dann `bpm / Liedtempo` mal die Kartenzeit.
+   */
+  setTempoMap(map: TempoMap | null) { if (!this.playing) this.map = map }
+  get tempoMap() { return this.map }
+  /** Tempofaktor gegenüber 100 % (nur mit Tempokarte). */
+  private get speed() { return speedFor(this._bpm, this.song.tempo_bpm) }
+  /** Kartenzeit (Sekunden bei 100 % ab Folgebeginn) zum Folge-Schlag; das Einzählen vor dem Bereich läuft im Tempo des ersten Takts. */
+  private sec(v: number) {
+    const m = this.map as TempoMap
+    if (v >= this.passStart) return m.secOf(v)
+    return m.secOf(this.passStart) - ((this.passStart - v) * m.barDur(Math.round(this.passStart / this.bpb))) / this.bpb
+  }
+  private beatOfSec(s: number) {
+    const m = this.map as TempoMap
+    const s0 = m.secOf(this.passStart)
+    if (s >= s0) return m.beatOf(s)
+    return this.passStart - ((s0 - s) * this.bpb) / m.barDur(Math.round(this.passStart / this.bpb))
+  }
   /** Liedschlag zur AudioContext-Zeit (während der Wiedergabe). */
-  beatAt(ctxTime: number) { return this.anchor.beat + ((ctxTime - this.anchor.ctx) * this._bpm) / 60 }
-  ctxAt(beat: number) { return this.anchor.ctx + beatsToSeconds(beat - this.anchor.beat, this._bpm) }
+  beatAt(ctxTime: number) {
+    if (!this.map) return this.anchor.beat + ((ctxTime - this.anchor.ctx) * this._bpm) / 60
+    return this.beatOfSec(this.sec(this.anchor.beat) + (ctxTime - this.anchor.ctx) * this.speed)
+  }
+  ctxAt(beat: number) {
+    if (!this.map) return this.anchor.ctx + beatsToSeconds(beat - this.anchor.beat, this._bpm)
+    return this.anchor.ctx + (this.sec(beat) - this.sec(this.anchor.beat)) / this.speed
+  }
+  /** Dauer (s) eines Ereignisses, das bei `beat` beginnt und `dur` Schläge lang ist. */
+  private secLen(beat: number, dur: number) { return this.map ? this.ctxAt(beat + dur) - this.ctxAt(beat) : beatsToSeconds(dur, this._bpm) }
+  /** Segmente für die Auswertung von `from` bis `to`: mit Tempokarte eines je Folgetakt (dort ist die Zeitachse linear), sonst eines. */
+  private segmentsFor(from: number, to: number): RunSegment[] {
+    const pass = this.pass
+    if (!this.map) return [{ ctxStart: this.ctxAt(from), beatStart: from, beatEnd: to, bpm: this._bpm, pass }]
+    const out: RunSegment[] = []
+    for (let k = Math.floor(from / this.bpb + 1e-9); k * this.bpb < to - 1e-9; k++) {
+      const b0 = Math.max(from, k * this.bpb)
+      const b1 = Math.min(to, (k + 1) * this.bpb)
+      if (b1 <= b0 + 1e-9) continue
+      const c0 = this.ctxAt(b0)
+      out.push({ ctxStart: c0, beatStart: b0, beatEnd: b1, bpm: (60 * (b1 - b0)) / (this.ctxAt(b1) - c0), pass })
+    }
+    return out
+  }
   get currentBeat() { return this.beatAt(this.ctx.currentTime) }
   get range() { return { from: this.passStart, to: this.passEnd } }
 
@@ -266,17 +312,19 @@ export class Player {
     this.idx = this.events.findIndex((e) => e.beat >= beat - 1e-6)
     if (this.idx < 0) this.idx = this.events.length
     if (this.recPlan) { this.stopRec(); this.scheduleRec(beat) } // passt der Plan nicht zum neuen Tempo, kommt er per setRecording + resumeRec
-    if (counting) { // noch im Einzählen: erstes Segment neu verankern
-      const first = this.segments[this.segments.length - 1]
-      if (first) { first.ctxStart = this.ctxAt(this.passStart); first.bpm = bpm }
+    if (counting) { // noch im Einzählen: Segmente des Durchlaufs neu verankern
+      this.segments = this.segments.filter((s) => s.pass !== this.pass)
+      this.segments.push(...this.segmentsFor(this.passStart, this.passEnd))
     } else {
-      this.segments.push({ ctxStart: now, beatStart: beat, beatEnd: this.passEnd, bpm, pass: this.pass })
+      this.segments.push(...this.segmentsFor(beat, this.passEnd))
     }
   }
 
+  /** Beendet die Segmente des laufenden Durchlaufs bei `beat`: spätere (je Takt vorab angelegte) entfallen, das laufende wird gekürzt. */
   private closeSegment(beat: number) {
+    if (this.map) for (let l = this.segments[this.segments.length - 1]; l && l.pass === this.pass && l.beatStart >= beat - 1e-9; l = this.segments[this.segments.length - 1]) this.segments.pop()
     const s = this.segments[this.segments.length - 1]
-    if (s) s.beatEnd = Math.min(s.beatEnd, Math.max(s.beatStart, beat))
+    if (s && s.pass === this.pass) s.beatEnd = Math.min(s.beatEnd, Math.max(s.beatStart, beat))
   }
 
   // --- Start/Stop ---
@@ -297,7 +345,7 @@ export class Player {
     this.anchor = { ctx: t0, beat: first }
     this.events = [...ci, ...this.eventsFor(cfg.metronome)]
     this.idx = 0
-    this.segments.push({ ctxStart: this.ctxAt(this.passStart), beatStart: this.passStart, beatEnd: this.passEnd, bpm, pass: 0 })
+    this.segments.push(...this.segmentsFor(this.passStart, this.passEnd))
     this.scheduleRec(this.passStart)
     this.timer = setInterval(() => this.tick(), 25)
     this.tick()
@@ -360,7 +408,7 @@ export class Player {
         this.events = this.eventsFor(this.cfg.metronome)
         this.idx = 0
         this.scheduleRec(this.passStart)
-        this.segments.push({ ctxStart: endCtx, beatStart: this.passStart, beatEnd: this.passEnd, bpm: this._bpm, pass: this.pass })
+        this.segments.push(...this.segmentsFor(this.passStart, this.passEnd))
       } else {
         if (now >= endCtx + 0.1) this.stop()
         break
@@ -376,7 +424,7 @@ export class Player {
     const ch = this.channels.get(e.voice as string)
     if (!ch || e.midi === undefined) return
     const t = ch.timbre
-    const dur = Math.max(0.05, beatsToSeconds(e.dur ?? 1, this._bpm) * 0.97)
+    const dur = Math.max(0.05, this.secLen(e.beat, e.dur ?? 1) * 0.97)
     const end = when + dur
     const osc = this.ctx.createOscillator()
     osc.setPeriodicWave(ch.wave)
@@ -421,7 +469,7 @@ export class Player {
   private pianoNote(e: PlayEvent, when: number) {
     const midis = e.midis ?? []
     if (!midis.length) return
-    const dur = Math.max(0.1, beatsToSeconds(e.dur ?? 1, this._bpm))
+    const dur = Math.max(0.1, this.secLen(e.beat, e.dur ?? 1))
     const peak = ((e.vel ?? 0.7) * 0.5) / Math.sqrt(midis.length)
     const oscs: OscillatorNode[] = []
     const gains: GainNode[] = []

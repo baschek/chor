@@ -36,8 +36,9 @@ export interface TimemapPlan { runs: RecRun[]; /** Folgetakte ohne Aufnahme (dor
 /**
  * Abschnitte für die Folgetakte k0…k1. Aufeinanderfolgende Takte, die in der Datei zusammenhängen und deren Tempo
  * höchstens 6 % abweicht, werden zu einem Abschnitt (mittleres Tempo) vereint.
+ * Mit `natural` (Modus B, die Zeitachse folgt der Aufnahme) zählt nur der Zusammenhang in der Datei (auf 5 ms genau), nicht das Tempo.
  */
-export function planTimemapRuns(seq: number[], auto: number[], spans: BarSpan[], k0: number, k1: number, bpb: number): TimemapPlan {
+export function planTimemapRuns(seq: number[], auto: number[], spans: BarSpan[], k0: number, k1: number, bpb: number, natural = false): TimemapPlan {
   const ka = matchAuto(seq, auto, 0) // vom Anfang der Folge zuordnen, damit ein Bereich in der Wiederholung den zweiten Durchgang trifft
   const runs: RecRun[] = []
   const gaps: number[] = []
@@ -47,7 +48,7 @@ export function planTimemapRuns(seq: number[], auto: number[], spans: BarSpan[],
     if (!span) { gaps.push(k); continue }
     const spb = (span.t1 - span.t0) / bpb
     const prev = runs[runs.length - 1]
-    if (prev && prev.vEnd === k * bpb && Math.abs((lastEnd.get(prev) ?? -9) - span.t0) < 0.05 && Math.abs(spb / prev.secPerBeat - 1) <= 0.06) {
+    if (prev && prev.vEnd === k * bpb && Math.abs((lastEnd.get(prev) ?? -9) - span.t0) < (natural ? 0.005 : 0.05) && (natural || Math.abs(spb / prev.secPerBeat - 1) <= 0.06)) {
       prev.vEnd = (k + 1) * bpb
       prev.secPerBeat = (span.t1 - prev.fileStart) / (prev.vEnd - prev.vStart)
       lastEnd.set(prev, span.t1)
@@ -58,6 +59,18 @@ export function planTimemapRuns(seq: number[], auto: number[], spans: BarSpan[],
     lastEnd.set(run, span.t1)
   }
   return { runs, gaps }
+}
+
+/**
+ * Dauer je Folgetakt k (Sekunden bei 100 %) für die Tempokarte: so lang wie in der Aufnahme (Zeitspanne des zugeordneten Takts),
+ * Takte ohne Aufnahme (Lücken) so lang wie notiert (60 · bpb / Liedtempo).
+ */
+export function tempoDurations(seq: number[], auto: number[], spans: BarSpan[], bpb: number, songBpm: number): number[] {
+  const ka = matchAuto(seq, auto, 0)
+  return seq.map((bar, k) => {
+    const span = ka[k] >= 0 ? spanFor(spans, ka[k], bar) : null
+    return span ? span.t1 - span.t0 : (60 * bpb) / songBpm
+  })
 }
 
 /** Mittleres Tempo der Aufnahme in Vierteln pro Minute (Median über die Takte), für die Anzeige. */

@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
     "lint": "eslint .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "selbsttest": "node scripts/selbsttest.mjs"
   },
   "dependencies": {
     "@fontsource-variable/archivo": "^5.3.1",
