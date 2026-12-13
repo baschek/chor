@@ -6,6 +6,7 @@ import { practice, type ResultView } from '../session/practice'
 import type { ScoredNote } from '../scoring/analyze'
 import NotationView from './NotationView'
 import { dateTime, percent, voiceName } from './format'
+import { getSettings } from '../settings'
 
 const COL = 46
 const BOX = 14
@@ -160,7 +161,7 @@ export default function ResultScreen({ song, result, fromBar, toBar }: { song: S
         </span>
       </div>
       <div className="pr-static">
-        <NotationView mode="static" song={song} own={s.voice} showOthers seq={seq} fromK={wFrom} bars={Math.max(win, shown)} results={notes} drifts={drifts}
+        <NotationView mode="static" lyricsAll={getSettings().lyricsAll} song={song} own={s.voice} showOthers seq={seq} fromK={wFrom} bars={Math.max(win, shown)} results={notes} drifts={drifts}
           range={{ k0: kMin, k1: kMax }} label={`Takte ${seq[wFrom]} bis ${seq[wFrom + shown - 1]} mit Markierungen`} />
       </div>
       <div className="actions">

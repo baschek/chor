@@ -96,6 +96,10 @@ export interface VoiceLayout {
   /** Silbenstellen nach Beginn sortiert (leer ohne Liedtext) */
   lyricItems: LyricItem[]
   lyricsByBar: Map<number, LyricItem[]>
+  /** Text zum Mitlesen: eigener Text, sonst je Takt der Text einer Stimme mit genau demselben Rhythmus (sonst leer) */
+  readLyricsByBar: Map<number, LyricItem[]>
+  /** Notenbeginne je Takt (ohne Haltebogen-Fortsetzungen), Schläge ab Liedanfang */
+  onsetsByBar: Map<number, number[]>
 }
 export interface SongLayout {
   bpb: number
@@ -215,9 +219,41 @@ export function buildLayout(song: SongData): SongLayout {
     }
     const lyricsByBar = new Map<number, LyricItem[]>()
     for (const l of lyricItems) { const x = lyricsByBar.get(l.bar); if (x) x.push(l); else lyricsByBar.set(l.bar, [l]) }
-    return { id: v.id, name: v.name, clef, shift: octaveShift(v), notes: pieces, rests, notesByBar, restsByBar, lyricItems, lyricsByBar }
+    const onsetsByBar = new Map<number, number[]>()
+    raw.forEach((n, ri) => {
+      const prev = ri > 0 ? raw[ri - 1] : null
+      const start = (n.bar - 1) * bpb + n.beat
+      const cont = !!prev && !!prev.tie && prev.midi === n.midi && Math.abs((prev.bar - 1) * bpb + prev.beat + prev.dur - start) < EPS
+      if (cont) return
+      const l = onsetsByBar.get(n.bar); if (l) l.push(start); else onsetsByBar.set(n.bar, [start])
+    })
+    return { id: v.id, name: v.name, clef, shift: octaveShift(v), notes: pieces, rests, notesByBar, restsByBar, lyricItems, lyricsByBar, readLyricsByBar: lyricsByBar, onsetsByBar }
   })
+  borrowLyrics(voices)
   return { bpb, bars: song.bars, fifths, timeNum: num, timeDen: den, voices }
+}
+
+const sameStarts = (a: number[], b: number[]) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) < EPS)
+
+/**
+ * Text zum Mitlesen für Stimmen ohne eigenen Text: je Takt der Text der ersten Stimme mit Text, deren Notenbeginne genau
+ * gleich sind (gleicher Rhythmus, z. B. Männer = Sopran eine Oktave tiefer). Anders rhythmisierte Takte bleiben ohne Text.
+ */
+export function borrowLyrics(voices: VoiceLayout[]) {
+  const donors = voices.filter((v) => v.lyricItems.length)
+  for (const v of voices) {
+    if (v.lyricItems.length || !donors.length) continue
+    const m = new Map<number, LyricItem[]>()
+    for (const [bar, starts] of v.onsetsByBar) {
+      const mine = [...starts].sort((a, b) => a - b)
+      for (const d of donors) {
+        const items = d.lyricsByBar.get(bar)
+        const theirs = [...(d.onsetsByBar.get(bar) ?? [])].sort((a, b) => a - b)
+        if (items?.length && sameStarts(mine, theirs)) { m.set(bar, items); break }
+      }
+    }
+    v.readLyricsByBar = m
+  }
 }
 
 const cache = new WeakMap<SongData, SongLayout>()

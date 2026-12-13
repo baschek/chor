@@ -201,7 +201,7 @@ export default function PracticeScreen() {
           : <div className="bar" role="status" aria-live="off">{barLabel}{running && p.micState === 'on' && st.feedback === 'live' && <span className="mono">{p.scored} bewertet · {p.hits} richtig</span>}{p.micError && <span className="warn-text"> {p.micError}</span>}</div>}
       </div>
 
-      <NotationView mode="live" song={song} own={p.voice} showOthers={st.showOthers} label={`Notenansicht ${song.title}`} seq={p.seq} k0={p.k0} k1={p.k1} running={running} feedback={st.feedback} view={viewMode} />
+      <NotationView mode="live" song={song} own={p.voice} showOthers={st.showOthers} label={`Notenansicht ${song.title}`} seq={p.seq} k0={p.k0} k1={p.k1} running={running} feedback={st.feedback} view={viewMode} lyricsAll={st.lyricsAll} />
 
       <div className="legend" aria-label="Legende">
         <span className="it"><i className="sw hit" /> richtig (±50 Cent)</span>
@@ -237,6 +237,7 @@ export default function PracticeScreen() {
         </div>
         <label className="chk"><input type="checkbox" checked={st.useMic} disabled={running} onChange={(e) => setSettings({ useMic: e.target.checked })} /> Mikrofon</label>
         <label className="chk"><input type="checkbox" checked={st.showOthers} onChange={(e) => setSettings({ showOthers: e.target.checked })} /> andere Stimmen</label>
+        <label className="chk"><input type="checkbox" checked={st.lyricsAll} disabled={!st.showOthers} onChange={(e) => setSettings({ lyricsAll: e.target.checked })} /> Text bei allen Stimmen</label>
         <label className="chk"><input type="checkbox" checked={p.countIn} onChange={(e) => practice.setOptions({ countIn: e.target.checked })} /> Einzählen</label>
       </div>
 

@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react'
 import type { SongData } from '../data/types'
 import { computePlaySequence, describeFlow, linearSequence } from '../music/flow'
 import { melodyVoiceId } from '../music/stages'
-import { rememberedMelody, rememberMelody } from '../settings'
+import { getSettings, rememberedMelody, rememberMelody } from '../settings'
 import { downloadMusicXml } from './actions'
 import NotationView from './NotationView'
 import { useRepo } from './hooks'
@@ -130,7 +130,7 @@ export default function ReviewScreen() {
                 <button type="button" className="btn small" onClick={() => shift(2)} disabled={showFrom >= song.bars - bars}>Takte danach</button>
               </span>
             </div>
-            <NotationView mode="static" song={song} own={ownVoice} showOthers seq={lin} fromK={showFrom} bars={bars} mark={mark} label={caption} />
+            <NotationView mode="static" lyricsAll={getSettings().lyricsAll} song={song} own={ownVoice} showOthers seq={lin} fromK={showFrom} bars={bars} mark={mark} label={caption} />
           </div>
           <p className="small grey" style={{ marginTop: 16 }}>
             Spielfolge: {describeFlow(flow.sequence) || '–'}{flow.sequence.length === song.bars && flow.sequence.every((b, i) => b === i + 1) ? ' (linear, keine Wiederholungen)' : ''}

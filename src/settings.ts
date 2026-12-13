@@ -18,9 +18,11 @@ export interface Settings {
   pianoVol: number
   /** Echo-Unterdrückung: die Wiedergabe wird nicht als Gesang gewertet (für Lautsprecher) */
   echoSuppress: boolean
+  /** Liedtext auch unter den anderen Stimmen zeigen (zum Mitlesen) */
+  lyricsAll: boolean
 }
 const KEY = 'chor.settings'
-const DEFAULTS: Settings = { theme: 'light', offsetMs: 0, useMic: true, showOthers: true, feedback: 'live', headphonesAck: false, clickVolume: 0.5, view: 'auto', pianoOn: true, pianoVol: 0.6, echoSuppress: false }
+const DEFAULTS: Settings = { theme: 'light', offsetMs: 0, useMic: true, showOthers: true, feedback: 'live', headphonesAck: false, clickVolume: 0.5, view: 'auto', pianoOn: true, pianoVol: 0.6, echoSuppress: false, lyricsAll: false }
 
 function load(): Settings {
   try { return { ...DEFAULTS, ...(JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Settings>) } } catch { return { ...DEFAULTS } }
