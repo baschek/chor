@@ -1,102 +1,88 @@
 import { describe, expect, it } from 'vitest'
 import type { SongData } from '../src/data/types'
 import { borrowLyrics, buildLayout } from '../src/notation/layout'
-import { approxMeasure, barNeeds, computeGeometry } from '../src/notation/render'
-import { Spacer, barPos, barRel, breakLines, linearBar, spaceBar, type BarSpace } from '../src/notation/spacing'
+import { parseSyllable, placeSyllables, type SylItem } from '../src/notation/lyrics'
+import { approxMeasure, computeGeometry, noteNeeds, xAt, type DrawState } from '../src/notation/render'
+import { breakLines, lineLayout, requiredPpb, solvePpb } from '../src/notation/spacing'
 import { song as demo } from './helpers'
 
-describe('spaceBar', () => {
-  it('ohne Ansprüche bleibt der Takt linear', () => {
-    const b = spaceBar(4, 50, [])
-    expect(b.width).toBe(200)
-    expect(barPos(b, 1)).toBeCloseTo(50)
-    expect(barPos(b, 2.5)).toBeCloseTo(125)
+describe('Dichte (ppb)', () => {
+  it('requiredPpb: engste Stelle bestimmt, ungültige Ansprüche zählen nicht', () => {
+    expect(requiredPpb([])).toBe(0)
+    expect(requiredPpb([{ rel: 0, to: 1, px: 40 }, { rel: 1, to: 1.25, px: 30 }, { rel: 2, to: 2, px: 999 }])).toBeCloseTo(120)
   })
-  it('schnelle Noten mit breiten Silben rücken auseinander, nichts schrumpft unter die Zeit', () => {
-    const needs = [0, 0.25, 0.5, 0.75].map((rel) => ({ rel, to: rel + 0.25, px: 40 }))
-    const b = spaceBar(4, 50, needs)
-    for (let i = 1; i < 4; i++) expect(barPos(b, i * 0.25) - barPos(b, (i - 1) * 0.25)).toBeGreaterThanOrEqual(40 - 1e-9)
-    expect(b.width).toBeGreaterThanOrEqual(200)
-    // lange Noten behalten mindestens ihren zeitlichen Platz
-    expect(barPos(b, 4) - barPos(b, 1)).toBeGreaterThanOrEqual(3 * 50 - 1e-9)
+  it('solvePpb: kleinster passender Wert, gedeckelt', () => {
+    expect(solvePpb(10, 100, (p) => p >= 37)).toBeCloseTo(37, 1)
+    expect(solvePpb(10, 100, (p) => p >= 5)).toBe(10)
+    expect(solvePpb(10, 100, () => false)).toBe(100)
   })
-  it('letzter Anspruch reicht bis zum Taktstrich inklusive Rand (tail)', () => {
-    const b = spaceBar(2, 10, [{ rel: 1, to: 2, px: 60 }], 8)
-    expect(b.width).toBeGreaterThanOrEqual(barPos(b, 1) + 68 - 1e-9)
+  it('lineLayout: Takte je Zeile aus Breite, mindestens einer, Zeile füllt die Breite genau', () => {
+    const a = lineLayout(1600, 4, 100) // 400 px je Takt
+    expect(a.bars).toBe(4)
+    expect(a.ppb).toBeCloseTo(100)
+    const b = lineLayout(1600, 4, 130) // 520 px je Takt → drei, dann auf 1600/12 angehoben
+    expect(b.bars).toBe(3)
+    expect(b.ppb).toBeCloseTo(1600 / 12)
+    const c = lineLayout(300, 4, 500) // zu eng: trotzdem ein Takt
+    expect(c.bars).toBe(1)
+    expect(c.ppb).toBeCloseTo(75)
   })
-  it('ignoriert ungültige Ansprüche', () => {
-    const b = spaceBar(4, 50, [{ rel: 5, to: 6, px: 999 }, { rel: 2, to: 2, px: 999 }, { rel: -1, to: 1, px: 999 }])
-    expect(b.width).toBe(200)
-  })
-  it('barPos und barRel sind Umkehrungen (auch außerhalb des Takts)', () => {
-    const b = spaceBar(4, 50, [{ rel: 0, to: 0.25, px: 70 }, { rel: 0.25, to: 0.5, px: 70 }, { rel: 2, to: 4, px: 300 }])
-    for (const r of [-0.5, 0, 0.1, 0.25, 0.4, 1, 2, 3.3, 4, 4.5]) expect(barRel(b, barPos(b, r))).toBeCloseTo(r, 6)
-    for (const x of [-20, 0, 30, 100, b.width, b.width + 40]) expect(barPos(b, barRel(b, x))).toBeCloseTo(x, 6)
-  })
-  it('barPos ist monoton', () => {
-    const b = spaceBar(4, 30, [{ rel: 1, to: 1.25, px: 55 }, { rel: 1.25, to: 4, px: 20 }])
-    let last = -Infinity
-    for (let r = 0; r <= 4; r += 0.125) { const x = barPos(b, r); expect(x).toBeGreaterThanOrEqual(last); last = x }
+  it('breakLines: gleich lange Zeilen, nur die letzte kürzer und nicht gestreckt', () => {
+    const lines = breakLines(2, 10, 4)
+    expect(lines.map((l) => [l.kFrom, l.kTo])).toEqual([[2, 6], [6, 10], [10, 11]])
+    expect(breakLines(0, 2, 0).map((l) => l.kTo - l.kFrom)).toEqual([1, 1, 1])
   })
 })
 
-describe('Spacer', () => {
-  const wide: BarSpace = spaceBar(4, 50, [{ rel: 0, to: 0.5, px: 90 }])
-  const bars = new Map<number, BarSpace>([[1, wide], [2, linearBar(4, 50)]])
-  const sp = new Spacer([1, 2, 1], 4, 50, bars)
+describe('placeSyllables', () => {
+  const measure = (t: string, px: number) => t.length * px * 0.5
+  const item = (anchor: number, text: string, chain = 0): SylItem => ({ anchor, left: anchor - 4, span: 20, syl: parseSyllable(text)!, chain })
+  const place = (items: SylItem[], px = 20) => placeSyllables(items, px, measure)
 
-  it('Takt-Offsets addieren die Breiten über die Spielfolge (wiederholter Takt zählt doppelt)', () => {
-    expect(sp.offsets).toEqual([0, wide.width, wide.width + 200, 2 * wide.width + 200])
-    expect(sp.width(0, 3)).toBeCloseTo(2 * wide.width + 200)
-    expect(sp.width(1, 2)).toBe(200)
+  it('genug Platz: jede Silbe mittig unter ihrer Note, volle Schrift, ohne Überlappung', () => {
+    const { placed, ok } = place([item(50, 'ab'), item(150, 'cde'), item(250, 'f')])
+    expect(ok).toBe(true)
+    placed.forEach((p, i) => { expect(p.shift).toBeCloseTo(0); expect(p.px).toBe(20); expect(p.x + p.w / 2).toBeCloseTo([50, 150, 250][i]) })
   })
-  it('pos und beatAt sind Umkehrungen, auch vor dem Anfang und hinter dem Ende', () => {
-    for (const v of [-2, 0, 0.2, 0.5, 3.9, 4, 5.25, 8, 11.5, 12, 14]) expect(sp.beatAt(sp.pos(v))).toBeCloseTo(v, 6)
-    for (const x of [-30, 0, 45, 130, 400, sp.offsets[3], sp.offsets[3] + 80]) expect(sp.pos(sp.beatAt(x))).toBeCloseTo(x, 6)
+  it('Platzmangel: Silben rücken zur Seite, Reihenfolge bleibt, Mindestabstand 0,3 em, Verschiebung begrenzt, Schrift bleibt', () => {
+    // fünf Silben à 30 px, Noten nur 28 px auseinander: braucht etwas Verschiebung
+    const items = [0, 1, 2, 3, 4].map((i) => item(100 + i * 28, 'abc'))
+    const { placed, ok } = place(items)
+    expect(ok).toBe(true)
+    for (let i = 1; i < placed.length; i++) expect(placed[i].x - (placed[i - 1].x + placed[i - 1].w)).toBeGreaterThanOrEqual(0.3 * 20 - 1e-6)
+    expect(placed.every((p) => Math.abs(p.shift) <= 1.5 * p.px + 1e-6)).toBe(true)
+    expect(placed.some((p) => Math.abs(p.shift) > 1)).toBe(true)
+    expect(placed.every((p) => p.px === 20)).toBe(true)
+    // symmetrisch um die Mitte
+    expect(placed[0].shift).toBeLessThan(0)
+    expect(placed[4].shift).toBeGreaterThan(0)
   })
-  it('pos ist monoton und stetig an den Taktgrenzen', () => {
-    expect(sp.pos(4)).toBeCloseTo(wide.width)
-    expect(sp.pos(8)).toBeCloseTo(wide.width + 200)
-    let last = -Infinity
-    for (let v = -1; v <= 13; v += 0.25) { const x = sp.pos(v); expect(x).toBeGreaterThan(last); last = x }
+  it('mehr Platzmangel: nur der enge Abschnitt wird kleiner, nie unter 70 %', () => {
+    const tight = [0, 1, 2, 3, 4, 5].map((i) => item(100 + i * 14, 'abcd'))
+    const far = [item(600, 'xy'), item(700, 'zz')]
+    const { placed } = place([...tight, ...far])
+    expect(placed.slice(0, 6).every((p) => p.px < 20 && p.px >= 14 - 1e-9)).toBe(true)
+    expect(placed.slice(6).every((p) => p.px === 20)).toBe(true)
   })
-  it('leere Folge fällt auf linear zurück', () => {
-    const e = new Spacer([], 4, 50, new Map())
-    expect(e.pos(3)).toBe(150)
-    expect(e.beatAt(150)).toBe(3)
+  it('aussichtslos: Schrift bei 70 %, Silben dürfen minimal überlappen, Verschiebung bleibt begrenzt', () => {
+    const items = Array.from({ length: 12 }, (_, i) => item(100 + i * 5, 'abcdef'))
+    const { placed, ok } = place(items)
+    expect(ok).toBe(false)
+    expect(placed.every((p) => Math.abs(p.px - 14) < 1e-9 && Math.abs(p.shift) <= 1.5 * 14 + 1e-6)).toBe(true)
+    for (let i = 1; i < placed.length; i++) expect(placed[i].x).toBeGreaterThanOrEqual(placed[i - 1].x - 1e-6) // Reihenfolge bleibt
+  })
+  it('Ketten sind unabhängig, Melisma hat keinen Text und bleibt an der Note', () => {
+    const { placed } = place([item(100, 'abcd', 0), item(110, 'abcd', 1), { anchor: 120, left: 116, span: 30, syl: parseSyllable('_')!, chain: 1 }])
+    expect(placed[0].shift).toBeCloseTo(0)
+    expect(placed[1].shift).toBeCloseTo(0)
+    expect(placed[2].x).toBe(116)
+  })
+  it('Bindestrich-Silben lassen mehr Abstand (Platz für den Strich)', () => {
+    const a = place([item(100, 'ab'), item(120, 'cd')]).placed
+    const b = place([item(100, 'ab-'), item(120, 'cd')]).placed
+    expect(b[1].x - (b[0].x + b[0].w)).toBeGreaterThan(a[1].x - (a[0].x + a[0].w) - 1e-9)
   })
 })
-
-describe('breakLines', () => {
-  const bar = linearBar(4, 50) // 200 px
-  const sp = new Spacer([1, 2, 3, 4, 5, 6, 7], 4, 50, new Map())
-  it('packt so viele Takte wie passen und streckt auf die volle Breite', () => {
-    const lines = breakLines(sp, 0, 6, 450)
-    expect(lines.map((l) => [l.kFrom, l.kTo])).toEqual([[0, 2], [2, 4], [4, 6], [6, 7]])
-    expect(lines[0].scale).toBeCloseTo(450 / 400)
-  })
-  it('deckt alle Takte lückenlos ab, mindestens einer je Zeile', () => {
-    const lines = breakLines(sp, 1, 5, 120)
-    expect(lines.map((l) => [l.kFrom, l.kTo])).toEqual([[1, 2], [2, 3], [3, 4], [4, 5], [5, 6]])
-    expect(lines[0].scale).toBeCloseTo(0.6) // zu breiter Einzeltakt wird gestaucht
-  })
-  it('höchstens maxBars je Zeile', () => {
-    const lines = breakLines(sp, 0, 6, 5000, 3)
-    expect(lines.map((l) => l.kTo - l.kFrom)).toEqual([3, 3, 1])
-  })
-  it('letzte Zeile wird nicht stärker gestreckt als die davor', () => {
-    const lines = breakLines(sp, 0, 4, 450)
-    expect(lines[lines.length - 1].scale).toBeLessThanOrEqual(lines[lines.length - 2].scale + 1e-9)
-    expect(lines[lines.length - 1].scale).toBeGreaterThanOrEqual(1)
-  })
-  it('breite Takte (Text) brechen früher um', () => {
-    const wideBars = new Map([[1, wideBar()], [2, wideBar()], [3, wideBar()]])
-    const s = new Spacer([1, 2, 3], 4, 50, wideBars)
-    expect(breakLines(s, 0, 2, 850).map((l) => l.kTo - l.kFrom)).toEqual([2, 1])
-    expect(bar.width).toBe(200)
-  })
-})
-function wideBar(): BarSpace { return spaceBar(4, 50, [{ rel: 0, to: 2, px: 300 }]) }
 
 // Mini-Lied (selbst geschrieben): Sopran mit Text, Alt im gleichen Rhythmus ohne Text, Tenor anders rhythmisiert.
 const mini: SongData = {
@@ -115,6 +101,7 @@ const mini: SongData = {
     T: [{ bar: 1, beat: 0, dur: 2, midi: 55 }, { bar: 1, beat: 2, dur: 2, midi: 57 }, { bar: 2, beat: 0, dur: 4, midi: 52 }],
   },
 }
+
 
 describe('borrowLyrics', () => {
   const l = buildLayout(mini)
@@ -138,36 +125,125 @@ describe('borrowLyrics', () => {
   })
 })
 
-describe('barNeeds', () => {
-  const l = buildLayout(mini)
-  const geo = (lyricsAll: boolean) => computeGeometry(l, 'S', 900, { showOthers: true, lyricsAll, measure: approxMeasure })
-  const rows = (lyricsAll: boolean) => geo(lyricsAll).rows
+// Dichter Text (selbst geschrieben): acht Achtel mit langen Wörtern, dann ein ruhiger Takt, dann wieder dicht.
+const words = ['Sil', 'ben-', 'lauf', 'schnell-', 'ste', 'Zun-', 'gen-', 'brecher']
+const dense: SongData = {
+  title: 'Dicht', tempo_bpm: 80, bars: 4, time_signature: '4/4',
+  voices: [{ id: 'S', name: 'Sopran', clef: 'treble' }, { id: 'B', name: 'Bass', clef: 'bass' }],
+  notes: {
+    S: [1, 2, 3, 4].flatMap((bar) => (bar === 2 || bar === 4
+      ? [0, 1, 2, 3].map((b) => ({ bar, beat: b, dur: 1, midi: 70 + b }))
+      : [0, 1, 2, 3, 4, 5, 6, 7].map((i) => ({ bar, beat: i * 0.5, dur: 0.5, midi: 70 + i })))),
+    B: [1, 2, 3, 4].flatMap((bar) => (bar === 2 || bar === 4
+      ? ['la', 'le', 'li', 'lo'].map((t, b) => ({ bar, beat: b, dur: 1, midi: 48 + b, lyric: t, lyrics: [t] }))
+      : words.map((t, i) => ({ bar, beat: i * 0.5, dur: 0.5, midi: 48 + (i % 5), lyric: t, lyrics: [t] })))),
+  },
+}
+const quarters = [1, 2, 3, 4].flatMap((bar) => [0, 1, 2, 3].map((b) => ({ bar, beat: b, dur: 1, midi: 48 + b, lyric: 'la', lyrics: ['la'] })))
+const sparse: SongData = { ...dense, title: 'Locker', notes: { S: quarters.map(({ lyric: _l, lyrics: _s, ...n }) => n), B: quarters } }
 
-  it('liefert Ansprüche je Note und Silbe, alle innerhalb des Takts', () => {
-    const needs = barNeeds(l, rows(false), 1, approxMeasure, false)
+describe('lineare Zeit und Dichte', () => {
+  const dl = buildLayout(dense)
+  const sl = buildLayout(sparse)
+  const wide = (t: string, px: number) => t.length * px * 0.8 // breite Schrift, damit der Text die Dichte bestimmt
+  const opts = { showOthers: true, measure: wide, measureKey: 'wide' }
+  const st = (geo: ReturnType<typeof computeGeometry>, startBeat: number): Pick<DrawState, 'geo' | 'startBeat' | 'anchorX'> => ({ geo, startBeat, anchorX: 200 })
+
+  it('x ist linear im Schlag: gleiche Takte gleich breit, gleiche Schritte gleich lang, unabhängig vom Startpunkt und vom Text', () => {
+    for (const lay of [dl, sl]) {
+      const g = computeGeometry(lay, 'B', 1400, opts)
+      const w = (k: number, from: number) => xAt(st(g, from), (k + 1) * 4) - xAt(st(g, from), k * 4)
+      for (let k = 0; k < 4; k++) expect(w(k, 0)).toBeCloseTo(4 * g.ppb, 9)
+      for (const b of [0, 1.3, 5]) expect(xAt(st(g, b), b + 1) - xAt(st(g, b), b)).toBeCloseTo(g.ppb, 9)
+      expect(xAt(st(g, 3), 3)).toBe(200)
+      // Rückrechnung: Schlag aus Pixel
+      const beatAt = (x: number, from: number) => from + (x - 200) / g.ppb
+      expect(beatAt(xAt(st(g, 2), 7.25), 2)).toBeCloseTo(7.25, 9)
+    }
+  })
+  it('Laufband: dichter Text hebt ppb über den Grundwert, lockerer nicht', () => {
+    const d = computeGeometry(dl, 'B', 1400, opts)
+    const s = computeGeometry(sl, 'B', 1400, opts)
+    expect(d.ppb).toBeGreaterThan(s.ppb)
+    expect(d.need.comfy).toBeGreaterThan(d.need.notes)
+    expect(s.ppb).toBeCloseTo(Math.max(34, Math.min(84, (1400 - s.leftW) / (4 * 4.6))))
+    const narrow = computeGeometry(dl, 'B', 390, opts) // Handy: das Band scrollt, die Dichte folgt dem Text statt Silben zu stauchen
+    expect(narrow.ppb).toBeCloseTo(narrow.need.comfy)
+  })
+  it('Dichte ohne Text: bestimmt nur durch die Noten, nie unter dem Grundwert', () => {
+    const none = computeGeometry(dl, 'S', 1400, opts)
+    expect(none.need.comfy).toBe(none.need.notes)
+    expect(none.need.notes).toBeGreaterThan(0)
+  })
+  it('Zeilenansicht: alle Zeilen gleich viele Takte, Zeile füllt die Breite, locker = Grundwert (vier Takte), dicht = weniger Takte', () => {
+    const s = computeGeometry(sl, 'B', 1900, { ...opts, line: true })
+    expect(s.lineBars).toBe(4)
+    const d = computeGeometry(dl, 'B', 1900, { ...opts, line: true })
+    expect(d.lineBars).toBeLessThan(4)
+    expect(d.lineBars).toBeGreaterThanOrEqual(1)
+    for (const g of [s, d]) {
+      expect(g.leftW + g.lineBars * 4 * g.ppb).toBeCloseTo(1900 - 12, 6)
+      expect(g.ppb).toBeGreaterThanOrEqual(g.need.comfy - 1e-6)
+    }
+  })
+  it('Zeilenansicht: wächst mit dichtem Text bis höchstens ein Takt je Zeile, dann „passt nicht“ (Laufband-Fallback)', () => {
+    const wide = computeGeometry(dl, 'B', 1900, { ...opts, line: true })
+    expect(wide.fits).toBe(true)
+    const phone = computeGeometry(dl, 'B', 390, { ...opts, line: true })
+    expect(phone.lineBars).toBe(1)
+    expect(phone.fits).toBe(false)
+    expect(phone.ppb * 4).toBeCloseTo(390 - phone.leftW - 12, 6)
+  })
+  it('statisch: Grundwert füllt die Breite, dichter Text hebt ppb darüber (Fläche wird breiter)', () => {
+    const s = computeGeometry(sl, 'B', 1400, { ...opts, fitBars: 4, range: { k0: 0, k1: 3 } })
+    expect(s.leftW + s.barPad + 24 + 4 * 4 * s.ppb).toBeLessThanOrEqual(1400 + 1e-6)
+    const d = computeGeometry(dl, 'B', 1400, { ...opts, fitBars: 4, range: { k0: 0, k1: 3 } })
+    expect(d.ppb).toBeGreaterThan(s.ppb)
+    expect(d.ppb).toBeGreaterThanOrEqual(d.need.min - 1e-6)
+  })
+  it('nur der sichtbare Ausschnitt zählt: ein ruhiger Takt allein braucht weniger als das dichte Lied', () => {
+    const calm = computeGeometry(dl, 'B', 1400, { ...opts, fitBars: 1, range: { k0: 1, k1: 1 }, measureKey: 'calm' })
+    const busy = computeGeometry(dl, 'B', 1400, { ...opts, fitBars: 1, range: { k0: 0, k1: 0 }, measureKey: 'busy' })
+    expect(calm.need.comfy).toBeLessThan(busy.need.comfy)
+  })
+  it('Silben: bei der gewählten Dichte (Zeile, Ausschnitt) überlappen sie nicht, Reihenfolge bleibt, Verschiebung begrenzt', () => {
+    const g = computeGeometry(dl, 'B', 1900, { ...opts, line: true, range: { k0: 0, k1: 3 } })
+    const row = g.rows.find((r) => r.own)!
+    const byK = g.lyrics.get('B')!
+    const all = [0, 1, 2, 3].flatMap((k) => (byK.get(k) ?? []).map((p) => ({ ...p, line: Math.floor(k / g.lineBars) }))).filter((p) => !p.syl.melisma)
+    expect(all).toHaveLength(2 * 8 + 2 * 4) // Takt 1 und 3: acht, Takt 2 und 4: vier
+    for (let i = 1; i < all.length; i++) {
+      if (all[i].line !== all[i - 1].line) continue // neue Zeile: neue Kette
+      expect(all[i].x).toBeGreaterThanOrEqual(all[i - 1].x + all[i - 1].w - 1e-6)
+    }
+    expect(all.every((p) => Math.abs(p.shift) <= 1.5 * p.px + 1e-6 && p.px >= 0.7 * row.lyricPx - 1e-6)).toBe(true)
+  })
+  it('Text bei allen Stimmen: die mitlesende Stimme bekommt eigene, kleinere Silben', () => {
+    const g = computeGeometry(dl, 'S', 1900, { ...opts, lyricsAll: true, measureKey: 'all' })
+    expect(g.lyrics.get('B')?.size).toBeGreaterThan(0)
+    expect(g.rows.find((r) => r.id === 'B')!.lyricPx).toBeGreaterThan(0)
+    const off = computeGeometry(dl, 'S', 1900, { ...opts, lyricsAll: false, measureKey: 'off' })
+    expect(off.lyrics.size).toBe(0)
+  })
+  it('Cursorgeschwindigkeit: gleiche Zeit, gleiche Strecke – in jedem Takt, auch mit Text', () => {
+    const g = computeGeometry(dl, 'B', 1400, opts)
+    const dt = 0.37 // Schläge je Messintervall
+    const deltas = [0, 4, 8, 12, 1.1].map((b) => xAt(st(g, 0), b + dt) - xAt(st(g, 0), b))
+    for (const d of deltas) expect(d).toBeCloseTo(dt * g.ppb, 9)
+  })
+})
+
+describe('noteNeeds', () => {
+  const l = buildLayout(mini)
+  const rows = computeGeometry(l, 'S', 900, { showOthers: true, measure: approxMeasure }).rows
+  it('liefert Ansprüche je Note, alle innerhalb des Takts', () => {
+    const needs = noteNeeds(l, rows, 1)
     expect(needs.length).toBeGreaterThan(0)
     for (const n of needs) { expect(n.rel).toBeGreaterThanOrEqual(0); expect(n.to).toBeGreaterThan(n.rel); expect(n.to).toBeLessThanOrEqual(4); expect(n.px).toBeGreaterThan(0) }
   })
-  it('breite Silben auf kurzen Noten erzwingen mehr Platz als die Zeit allein', () => {
-    const own = rows(false).find((r) => r.id === 'S')
-    expect(own?.lyricPx).toBeGreaterThan(0)
-    const lyric = barNeeds(l, rows(false), 1, () => 120, false).find((n) => n.rel === 0 && n.to === 0.5 && n.px >= 120)
-    expect(lyric).toBeDefined()
-    const b = spaceBar(4, 40, barNeeds(l, rows(false), 1, () => 120, false))
-    expect(barPos(b, 0.5)).toBeGreaterThanOrEqual(120 - 1e-9)
-  })
-  it('Text bei allen Stimmen fügt Ansprüche der anderen Stimmen hinzu', () => {
-    const without = barNeeds(l, rows(false), 1, () => 100, false).filter((n) => n.px >= 100).length
-    const withAll = barNeeds(l, rows(true), 1, () => 100, true).filter((n) => n.px >= 100).length
-    expect(withAll).toBeGreaterThan(without)
-  })
-  it('Stimmen ohne Text haben nur Notenansprüche (kleiner als eine Silbe)', () => {
-    const needs = barNeeds(l, rows(false).filter((r) => r.id !== 'S'), 2, () => 500, false)
-    expect(needs.every((n) => n.px < 500)).toBe(true)
-  })
-  it('Demo-Übung: Geometrie liefert für jeden Takt eine Breite, die die lineare nie unterschreitet', () => {
+  it('Demo-Übung: ppb nie unter dem, was die Noten allein brauchen', () => {
     const lay = buildLayout(demo)
     const g = computeGeometry(lay, 'B', 1200, { showOthers: true, measure: approxMeasure })
-    for (let k = 0; k < demo.bars; k++) expect(g.space.width(k, k + 1)).toBeGreaterThanOrEqual(lay.bpb * g.ppb - 1e-6)
+    expect(g.ppb).toBeGreaterThanOrEqual(g.need.notes - 1e-6)
   })
 })

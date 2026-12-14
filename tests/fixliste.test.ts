@@ -13,7 +13,7 @@ import { buildPianoEvents } from '../src/music/piano'
 import { buildVoiceNotes } from '../src/music/timeline'
 import { buildLayout } from '../src/notation/layout'
 import { lineBarsFor, computeGeometry } from '../src/notation/render'
-import { parseSyllable, placeLyrics, syllableForPass } from '../src/notation/lyrics'
+import { parseSyllable, placeSyllables, syllableForPass } from '../src/notation/lyrics'
 import { buildTrace, buildSeqTimes, MAX_TRACE_VALUES } from '../src/scoring/trace'
 import { filterFrames, fixOctaves, resampleLine, type PitchFrame, type VoicedFrame } from '../src/scoring/pitch-track'
 import { practice, sha256Hex } from '../src/session/practice'
@@ -80,10 +80,11 @@ describe('Liedtext', () => {
   })
   it('Platzierung verkleinert bei Platzmangel, aber nicht unter 70 %', () => {
     const measure = (t: string, px: number) => t.length * px * 0.6
-    const p = placeLyrics([{ x: 0, span: 30, syl: parseSyllable('Wunderbar')! }, { x: 30, span: 30, syl: parseSyllable('so')! }], 20, measure)
-    expect(p[0].px).toBeLessThan(20)
-    expect(p[0].px).toBeGreaterThanOrEqual(14)
-    expect(p[1].px).toBe(20)
+    const { placed } = placeSyllables([
+      { anchor: 15, left: 10, span: 30, syl: parseSyllable('Wunderbar')!, chain: 0 }, { anchor: 20, left: 15, span: 30, syl: parseSyllable('so')!, chain: 0 },
+    ], 20, measure)
+    expect(placed[0].px).toBeLessThan(20)
+    expect(placed[0].px).toBeGreaterThanOrEqual(14 - 1e-9)
   })
   it('Demo: Text liegt auf Notenbeginnen, Haltebögen und Pausen bekommen keinen', () => {
     const l = buildLayout(demoSong)
@@ -245,8 +246,9 @@ describe('Zeilenansicht', () => {
   it('etwa vier Takte, auf schmalen Bildschirmen drei', () => { expect(lineBarsFor(1000)).toBe(4); expect(lineBarsFor(480)).toBe(3) })
   it('feste Taktzahl im Fenster: Zeile passt in die Breite', () => {
     const l = buildLayout(demoSong)
-    const g = computeGeometry(l, 'B', 1000, { showOthers: true, fitBars: 4 })
-    expect(g.leftW + g.barPad + 4 * 4 * g.ppb).toBeLessThanOrEqual(1000)
+    const g = computeGeometry(l, 'B', 1000, { showOthers: true, line: true })
+    expect(g.lineBars).toBeGreaterThanOrEqual(1)
+    expect(g.leftW + g.lineBars * 4 * g.ppb).toBeLessThanOrEqual(1000)
   })
 })
 

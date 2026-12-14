@@ -203,7 +203,7 @@ describe('Geometrie', () => {
     expect(g.leftW).toBeLessThan(150)
   })
   it('feste Taktzahl füllt die Breite', () => {
-    const g = computeGeometry(l, 'B', 1200, { showOthers: true, fitBars: 6 })
+    const g = computeGeometry(l, 'S', 1200, { showOthers: true, fitBars: 6 }) // Sopran ohne Text: nur die Noten bestimmen die Dichte
     expect(g.leftW + g.barPad + 6 * 4 * g.ppb).toBeLessThanOrEqual(1200)
   })
 })

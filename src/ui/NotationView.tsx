@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FeedbackMode, SongData } from '../data/types'
 import { layoutFor } from '../notation/layout'
 import { canvasMeasure, computeGeometry, draw, makeHatch, readPalette, type DrawState, type Geometry, type Palette, type ResultMark } from '../notation/render'
-import { breakLines, type Line, type Spacer } from '../notation/spacing'
+import { breakLines, type Line } from '../notation/spacing'
 import { practice } from '../session/practice'
 import { segBeat, segCtx, type ScoredNote } from '../scoring/analyze'
 
@@ -40,16 +40,6 @@ export interface StaticProps {
   range?: { k0: number; k1: number }
 }
 type Props = (LiveProps | StaticProps) & { song: SongData; own: string; showOthers: boolean; label: string; /** Liedtext auch unter den anderen Stimmen */ lyricsAll?: boolean }
-
-const lineCache = new WeakMap<Spacer, { key: string; lines: Line[] }>()
-function linesFor(space: Spacer, k0: number, k1: number, avail: number): Line[] {
-  const key = `${k0}|${k1}|${Math.round(avail)}`
-  const hit = lineCache.get(space)
-  if (hit && hit.key === key) return hit.lines
-  const lines = breakLines(space, k0, k1, avail)
-  lineCache.set(space, { key, lines })
-  return lines
-}
 
 const FONTS = ['20px Bravura', "600 14px 'Archivo Variable'", "500 12px 'Martian Mono'"]
 
@@ -107,19 +97,21 @@ export default function NotationView(props: Props) {
         // Zeilenansicht: andere Stimmen klein; die Zeile (und wenn Platz ist, die nächste) passt ohne Scrollen auf den Bildschirm
         const docTop = box.getBoundingClientRect().top + window.scrollY
         const availH = Math.max(240, window.innerHeight - docTop - 8)
-        let geo = computeGeometry(layout, p.own, w, { ...base, tight: true, fitBars: 4 })
-        if (geo.height > availH) geo = computeGeometry(layout, p.own, w, { ...base, tight: true, fitBars: 4, spOwn: w < 760 ? 8 : 11 })
-        // ein einzelner Takt, der mit Text viel breiter wäre als das Fenster (Handy), würde gestaucht und Silben überlappen: dann Laufband
-        if (p.mode === 'live' && linesFor(geo.space, p.k0, p.k1, w - geo.leftW - 16).some((l) => l.scale < 0.95)) line = false
+        const lo = { ...base, tight: true, line: true, range: p.mode === 'live' ? { k0: p.k0, k1: p.k1 } : undefined }
+        let geo = computeGeometry(layout, p.own, w, lo)
+        if (geo.height > availH) geo = computeGeometry(layout, p.own, w, { ...lo, spOwn: w < 760 ? 8 : 11 })
+        // selbst ein einzelner Takt brächte den Text nicht lesbar unter (Handy): dann Laufband
+        if (!geo.fits) line = false
         else { preview = geo.height * 2 <= availH; lineGeo = geo }
       }
-      let geo: Geometry = lineGeo ?? computeGeometry(layout, p.own, w, { ...base, fitBars: p.mode === 'static' ? p.bars : undefined })
-      // statisch: passen die Takte (mit Text) nicht in die Breite (Handy), wird die Fläche breiter und der Rahmen scrollt, statt Silben zu stauchen
+      let geo: Geometry = lineGeo ?? computeGeometry(layout, p.own, w, p.mode === 'static'
+        ? { ...base, fitBars: p.bars, range: { k0: p.fromK, k1: p.fromK + p.bars - 1 } }
+        : base)
+      // statisch: braucht der Text mehr Dichte, als in die Breite passt (Handy), wird die Fläche breiter und der Rahmen scrollt
       let cw = w
       if (p.mode === 'static') {
-        const chrome = geo.leftW + geo.barPad + 24
-        const natural = geo.space.width(p.fromK, p.fromK + p.bars)
-        if (natural > (w - chrome) / 0.95) { cw = Math.ceil(chrome + natural); geo = { ...geo, width: cw } }
+        const need = geo.leftW + geo.barPad + 24 + p.bars * bpb * geo.ppb
+        if (need > w + 0.5) { cw = Math.ceil(need); geo = { ...geo, width: cw } }
       }
       const totalH = line && preview ? geo.height * 2 : geo.height
       const dpr = window.devicePixelRatio || 1
@@ -162,9 +154,8 @@ export default function NotationView(props: Props) {
       } else {
         const startBeat = p.fromK * bpb
         const anchorX = geo.leftW + geo.barPad
-        const natural = geo.space.width(p.fromK, p.fromK + p.bars)
         st = {
-          geo, pal, layout, song: p.song, seq: p.seq, startBeat, anchorX, showLesekopf: false, hatch, scale: natural > 0 ? (cw - geo.leftW - geo.barPad - 24) / natural : 1,
+          geo, pal, layout, song: p.song, seq: p.seq, startBeat, anchorX, showLesekopf: false, hatch,
           range: p.range ? { from: p.range.k0 * bpb, to: (p.range.k1 + 1) * bpb } : undefined,
           results: p.results ? resultMap(p.results) : undefined,
           drifts: p.drifts,
@@ -173,21 +164,21 @@ export default function NotationView(props: Props) {
       }
       if (line && p.mode === 'live') {
         const anchorX = geo.leftW + geo.barPad
-        const lines = linesFor(geo.space, p.k0, p.k1, w - geo.leftW - 16)
+        const lines = breakLines(p.k0, p.k1, geo.lineBars)
         const kNow = Math.max(p.k0, Math.min(p.k1, Math.floor(st.startBeat / bpb + 1e-9)))
         const li = Math.max(0, lines.findIndex((l) => kNow < l.kTo))
         const cur = lines[li]
         const cursor = Math.max(p.k0 * bpb, Math.min((p.k1 + 1) * bpb, st.startBeat))
         // rechts nach dem letzten Takt der Zeile abdecken, sonst lugt der nächste Takt hinein
-        const endOf = (l: Line) => Math.ceil(anchorX + geo.space.width(l.kFrom, l.kTo) * l.scale - geo.barPad) + 2 // Schlussstrich der Zeile bleibt sichtbar
+        const endOf = (l: Line) => Math.ceil(anchorX + (l.kTo - l.kFrom) * bpb * geo.ppb - geo.barPad) + 2 // Schlussstrich der Zeile bleibt sichtbar
         const cover = (l: Line) => { const endX = endOf(l); if (endX < w) { ctx.fillStyle = pal.bg; ctx.fillRect(endX, 0, w - endX, geo.height) } }
-        draw(ctx, { ...st, startBeat: cur.kFrom * bpb, anchorX, scale: cur.scale, showLesekopf: false, cursorBeat: cursor })
+        draw(ctx, { ...st, startBeat: cur.kFrom * bpb, anchorX, showLesekopf: false, cursorBeat: cursor })
         cover(cur)
         const next = lines[li + 1]
         if (preview && next) { // nächste Zeile schon sichtbar, etwas blasser
           ctx.save()
           ctx.translate(0, geo.height)
-          draw(ctx, { ...st, startBeat: next.kFrom * bpb, anchorX, scale: next.scale, showLesekopf: false, sung: undefined, countIn: null })
+          draw(ctx, { ...st, startBeat: next.kFrom * bpb, anchorX, showLesekopf: false, sung: undefined, countIn: null })
           cover(next)
           ctx.fillStyle = pal.bg; ctx.globalAlpha = 0.45; ctx.fillRect(geo.leftW, 0, w - geo.leftW, geo.height); ctx.globalAlpha = 1
           ctx.restore()
@@ -195,7 +186,7 @@ export default function NotationView(props: Props) {
       } else {
         draw(ctx, st)
         if (p.mode === 'static') { // der Takt nach dem Fenster darf nicht rechts hineinlugen
-          const endX = Math.ceil(st.anchorX + geo.space.width(p.fromK, p.fromK + p.bars) * (st.scale ?? 1) - geo.barPad) + 2
+          const endX = Math.ceil(st.anchorX + p.bars * bpb * geo.ppb - geo.barPad) + 2
           if (endX < cw) { ctx.fillStyle = pal.bg; ctx.fillRect(endX, 0, cw - endX, geo.height) }
         }
       }

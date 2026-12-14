@@ -130,6 +130,36 @@ async function main() {
       await step('Demo-Titel', async () => { demoTitle = await page.evaluate(() => JSON.parse(localStorage.getItem('chor-demo-server')).docs.find((d) => d.entity === 'song' && d.id !== 'selbsttest-silben')?.data.title); if (!demoTitle) throw new Error('keine Demo-Übung') })
       if (demoTitle) {
         await step('05-zeile-demo', async () => { await open(demoTitle); await shot('05-ueben-zeile-demo') })
+        await step('05b-cursor-tempo', async () => {
+          // Zeilenansicht läuft: Cursor-x (längste dunkle Spalte im Canvas) in festem Zeitabstand messen; die Geschwindigkeit muss konstant sein
+          await page.locator('main').click({ position: { x: 5, y: 5 } }).catch(() => {})
+          await page.keyboard.press('Space')
+          const samples = []
+          for (let i = 0; i < 18; i++) {
+            const m = await page.evaluate(() => {
+              const cv = document.querySelector('.notation canvas'); const c = cv.getContext('2d')
+              const h = cv.height, w = cv.width
+              const img = c.getImageData(0, 0, w, h).data
+              const cols = new Array(w).fill(0)
+              for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const o = (y * w + x) * 4; if (img[o] + img[o + 1] + img[o + 2] < 120) cols[x]++ }
+              const mx = Math.max(...cols)
+              const xs = cols.map((n, x) => (n >= mx * 0.95 ? x : -1)).filter((x) => x >= 0)
+              return { t: performance.now(), x: xs.reduce((a, b) => a + b, 0) / xs.length, run: mx }
+            })
+            samples.push(m)
+            await page.waitForTimeout(250)
+          }
+          await page.keyboard.press('Space')
+          const v = []
+          for (let i = 1; i < samples.length; i++) { const dx = samples[i].x - samples[i - 1].x; if (dx > 2 && dx < 400) v.push(dx / ((samples[i].t - samples[i - 1].t) / 1000)) }
+          v.shift() // das erste Intervall enthält den Start (Einzählen endet irgendwo darin)
+          log(`Cursor-Geschwindigkeit px/s (${w}x${h}): ${v.map((x) => x.toFixed(0)).join(' ')}`)
+          if (v.length >= 2) {
+            const ratio = Math.max(...v) / Math.min(...v)
+            log(`  größter/kleinster Wert: ${ratio.toFixed(2)}`)
+            if (ratio > 1.25) throw new Error(`Cursor nicht gleichmäßig (Verhältnis ${ratio.toFixed(2)})`)
+          } else log('  zu wenige Messwerte (Wiedergabe lief nicht?)')
+        })
         await step('06-laufband-demo', async () => { await settings({ view: 'scroll', lyricsAll: false }); await reload(); await open(demoTitle); await shot('06-ueben-laufband-demo') })
         await step('07-durchlauf', async () => { await page.locator('main').click({ position: { x: 5, y: 5 } }).catch(() => {}); await page.keyboard.press('Space'); await page.waitForTimeout(7000); await shot('07-ueben-laeuft') })
         await step('08-auswertung', async () => { await page.keyboard.press('Space'); await page.waitForTimeout(1200); await shot('08-auswertung') })

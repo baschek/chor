@@ -1,13 +1,14 @@
 // Zeichnet das Notenband (Canvas 2D) aus einem SongLayout. SMuFL-Glyphen aus Bravura, Linien und Flächen selbst.
-// Das Band folgt der Zeit, aber mit Mindestplatz je Note und Silbe (siehe spacing.ts): x = anchorX + (pos(Schlag) − pos(startBeat)) · scale.
+// Die Zeit ist linear: x = anchorX + (Schlag − startBeat) · ppb, eine Dichte ppb für alles (siehe spacing.ts). Silben rücken bei Platzmangel
+// unter ihren Noten zur Seite oder werden kleiner (siehe lyrics.ts), Noten bleiben, wo die Zeit sie hinsetzt.
 // Gezeichnet wird nur, was im Fenster liegt.
 import type { SongData } from '../data/types'
 import { resultKey, visibleBars, type LyricItem, type NoteItem, type RestItem, type SongLayout, type VoiceLayout } from './layout'
 import { passInfo } from '../music/flow'
 import { FONT, G, glyph, timeSigDigits, W } from './smufl'
 import { keyAlterations, keySigPosition } from './pitch'
-import { parseSyllable, placeLyrics, syllableForPass, type Syllable } from './lyrics'
-import { spaceBar, Spacer, type BarSpace, type Need } from './spacing'
+import { placeSyllables, syllableForPass, type SylItem, type SylPlaced } from './lyrics'
+import { lineLayout, requiredPpb, solvePpb, type Need } from './spacing'
 
 export interface Palette {
   bg: string; ink: string; grey: string; line: string; faint: string; hit: string; near: string; octave: string; drift: string; tint: string
@@ -30,9 +31,18 @@ export interface Row {
   lyricPx: number; lyricBase: number
 }
 export interface Geometry {
-  width: number; height: number; leftW: number; header: number; compact: boolean; spOwn: number; spOther: number; barPad: number; ppb: number; rows: Row[]
-  /** Notenabstand über die Spielfolge (Pixel je Folge-Schlag, nicht linear) */
-  space: Spacer
+  width: number; height: number; leftW: number; header: number; compact: boolean; spOwn: number; spOther: number; barPad: number
+  /** Pixel je Schlag, für das ganze Lied gleich */
+  ppb: number
+  rows: Row[]
+  /** Silben je Zeile und Folgetakt (x in Pixeln ab Schlag 0, also x = ppb · Schlag) */
+  lyrics: Map<string, Map<number, SylPlaced[]>>
+  /** Dichte, die die engsten Stellen brauchen: bei 80 % Schrift (Planung) und bei 70 % (äußerstes Maß) */
+  need: { notes: number; comfy: number; min: number }
+  /** Zeilenansicht: Takte je Zeile (0 sonst) */
+  lineBars: number
+  /** die engsten Stellen passen auch bei 70 % Schrift in ppb */
+  fits: boolean
 }
 
 /** Textbreite in Pixeln (im Canvas `measureText`); ohne Canvas eine Näherung. */
@@ -53,8 +63,12 @@ export interface GeometryOpts {
   /** Linienabstand der eigenen Stimme überschreiben (zum Einpassen in die Höhe) */
   spOwn?: number
   measure?: Measure
-  /** ändert sich, wenn die Schriften geladen sind (Breiten neu messen) */
+  /** ändert sich, wenn die Schriften geladen sind (Breiten neu messen); gehört zu `measure` und gehört in den Zwischenspeicher-Schlüssel */
   measureKey?: string
+  /** Zeilenansicht: Takte je Zeile ergeben sich aus der Breite (mindestens einer) */
+  line?: boolean
+  /** Übungsbereich (Folge-Indizes, einschließlich): nur dort zählen die engen Stellen; sonst das ganze Lied bzw. in der statischen Ansicht das Fenster */
+  range?: { k0: number; k1: number }
 }
 
 export const LYRIC_OWN = (compact: boolean) => (compact ? 19 : 25)
@@ -96,10 +110,31 @@ export function computeGeometry(layout: SongLayout, ownId: string, width: number
     y += height
   }
   const bpb = layout.bpb
-  const ppb = o.fitBars ? Math.max(14, (width - leftW - barPad - 24) / (o.fitBars * bpb)) : Math.max(34, Math.min(84, (width - leftW) / (bpb * 4.6)))
   const seq = o.seq ?? Array.from({ length: layout.bars }, (_, i) => i + 1)
-  const space = spacerFor(layout, rows, seq, ppb, barPad, !!o.lyricsAll, o.measure ?? approxMeasure, `${ownId}|${o.showOthers}|${o.lyricsAll}|${o.tight}|${spOwn}|${compact}|${o.measureKey ?? ''}`)
-  return { width, height: Math.ceil(y + 6), leftW, header, compact, spOwn, spOther, barPad, ppb, rows, space }
+  const kA = Math.max(0, o.range?.k0 ?? 0)
+  const kB = Math.min(seq.length - 1, o.range?.k1 ?? seq.length - 1)
+  const measure = o.measure ?? approxMeasure
+  const rowsKey = `${ownId}|${o.showOthers}|${o.lyricsAll}|${o.tight}|${spOwn}|${compact}|${o.measureKey ?? ''}`
+  const need = densityFor(layout, rows, seq, kA, kB, !!o.lyricsAll, measure, `${rowsKey}|${seq.join(',')}|${kA}|${kB}`)
+  let ppb: number
+  let lineBars = 0
+  if (o.line) {
+    // Zeilenansicht: Grundwert wie früher (etwa vier Takte je Zeile), angehoben auf das, was die engen Stellen brauchen, gedeckelt durch die Breite (ein Takt)
+    const avail = width - leftW - 12
+    const L = lineLayout(avail, bpb, Math.max(avail / (lineBarsFor(width) * bpb), need.comfy))
+    ppb = L.ppb; lineBars = L.bars
+  } else if (o.fitBars) {
+    // feste Taktzahl im Fenster (statische Ansicht): so breit wie es passt, mindestens so dicht, dass der Text bei der kleinsten Schrift (70 %) noch Platz hat;
+    // braucht er mehr als die Breite, wird die Fläche breiter und scrollt
+    ppb = Math.max(14, (width - leftW - barPad - 24) / (o.fitBars * bpb), need.min)
+  } else {
+    // Laufband: Grundwert wie früher, angehoben bis zu den engen Stellen (das Band scrollt, die Breite deckelt hier nicht)
+    const base = Math.max(34, Math.min(84, (width - leftW) / (bpb * 4.6)))
+    ppb = Math.max(base, need.comfy)
+  }
+  const breaks = o.line ? { k0: kA, n: lineBars } : null
+  const lyrics = lyricsFor(layout, rows, seq, ppb, !!o.lyricsAll, measure, breaks, `${rowsKey}|${seq.join(',')}|${Math.round(ppb * 1000)}|${breaks ? `${breaks.k0}/${breaks.n}` : ''}`)
+  return { width, height: Math.ceil(y + 6), leftW, header, compact, spOwn, spOther, barPad, ppb, rows, lyrics, need, lineBars, fits: need.min <= ppb * 1.02 }
 }
 
 const ACC_W = (a: number) => (a > 0 ? W.accidentalSharp : a < 0 ? W.accidentalFlat : W.accidentalNatural)
@@ -111,8 +146,8 @@ function noteNeed(n: NoteItem, sp: number, nextAcc: number | null): number {
   return (w + (nextAcc !== null ? ACC_W(nextAcc) + 0.35 : 0)) * sp
 }
 
-/** Ansprüche je gedrucktem Takt aus allen sichtbaren Zeilen (Noten, Pausen, Silben). */
-export function barNeeds(layout: SongLayout, rows: Row[], bar: number, measure: Measure, lyricsAll: boolean): Need[] {
+/** Ansprüche der Noten und Pausen eines gedruckten Takts aus allen sichtbaren Zeilen (Silben: siehe `rowSyllables`). */
+export function noteNeeds(layout: SongLayout, rows: Row[], bar: number): Need[] {
   const bpb = layout.bpb
   const b0 = (bar - 1) * bpb
   const out: Need[] = []
@@ -125,39 +160,83 @@ export function barNeeds(layout: SongLayout, rows: Row[], bar: number, measure: 
       ...(v.restsByBar.get(bar) ?? []).filter((r) => !r.wholeBar).map((r) => ({ rel: r.start - b0, acc: null, base: 1.5 * row.sp })),
     ].sort((a, b) => a.rel - b.rel)
     evs.forEach((e, i) => { const next = evs[i + 1]; out.push({ rel: e.rel, to: next ? next.rel : bpb, px: e.base + accPx(next?.acc) }) })
-    const lyr = rowLyrics(v, row.own, lyricsAll)
-    const ls = lyr?.get(bar) ?? []
-    const px = row.lyricPx
-    if (px && ls.length) {
-      const sorted = [...ls].sort((a, b) => a.start - b.start)
-      sorted.forEach((l, i) => {
-        let w = 0
-        for (const tok of l.lyrics) {
-          const syl = parseSyllable(tok)
-          if (!syl || syl.melisma || !syl.text) continue
-          w = Math.max(w, measure(syl.text, px, row.own) + (syl.hyphen ? Math.max(10, px * 0.6) : Math.max(5, px * 0.3)))
-        }
-        if (w > 0) out.push({ rel: l.start - b0, to: sorted[i + 1] ? sorted[i + 1].start - b0 : bpb, px: w })
-      })
-    }
   }
   return out
 }
 
-const spacerCache = new WeakMap<SongLayout, Map<string, { bars: Map<number, BarSpace>; ppb: number; barPad: number; seqKey: string; space: Spacer }>>()
+/** Silben einer Zeile über die Folgetakte kFrom … kTo, in Pixeln ab Schlag 0 (x = ppb · Schlag). Eine Kette je Notenzeile; `breaks` trennt die Ketten an den Zeilenanfängen. */
+export function rowSyllables(layout: SongLayout, row: Row, seq: number[], kFrom: number, kTo: number, ppb: number, lyricsAll: boolean, breaks: { k0: number; n: number } | null): { items: SylItem[]; ks: number[] } {
+  const bpb = layout.bpb
+  const lyr = rowLyrics(row.layout, row.own, lyricsAll)
+  const items: SylItem[] = []
+  const ks: number[] = []
+  if (!lyr) return { items, ks }
+  const info = passInfo(seq)
+  for (let k = Math.max(0, kFrom); k <= Math.min(seq.length - 1, kTo); k++) {
+    const bar = seq[k]
+    const shift = (k - (bar - 1)) * bpb
+    for (const l of [...(lyr.get(bar) ?? [])].sort((a, b) => a.start - b.start)) {
+      const syl = syllableForPass(l.lyrics, info[k]?.time ?? 1)
+      if (!syl) continue
+      const left = (l.start + shift) * ppb
+      items.push({ anchor: left + 0.55 * row.sp, left, span: l.dur * ppb, syl, chain: breaks ? Math.floor((k - breaks.k0) / breaks.n) : 0 })
+      ks.push(k)
+    }
+  }
+  return { items, ks }
+}
 
-function spacerFor(layout: SongLayout, rows: Row[], seq: number[], ppb: number, barPad: number, lyricsAll: boolean, measure: Measure, key: string): Spacer {
-  let m = spacerCache.get(layout)
-  if (!m) { m = new Map(); spacerCache.set(layout, m) }
-  const seqKey = seq.join(',')
+type Cache<T> = WeakMap<SongLayout, Map<string, T>>
+function cached<T>(c: Cache<T>, layout: SongLayout, key: string, make: () => T): T {
+  let m = c.get(layout)
+  if (!m) { m = new Map(); c.set(layout, m) }
   const hit = m.get(key)
-  if (hit && Math.abs(hit.ppb - ppb) < 1e-6 && hit.barPad === barPad && hit.seqKey === seqKey) return hit.space
-  const bars = new Map<number, BarSpace>()
-  for (const bar of new Set(seq)) bars.set(bar, spaceBar(layout.bpb, ppb, barNeeds(layout, rows, bar, measure, lyricsAll), barPad))
-  const space = new Spacer(seq, layout.bpb, ppb, bars)
-  if (m.size > 12) m.clear()
-  m.set(key, { bars, ppb, barPad, seqKey, space })
-  return space
+  if (hit) return hit
+  const v = make()
+  if (m.size > 16) m.clear()
+  m.set(key, v)
+  return v
+}
+
+const SYL_PLAN = 0.8 // Planungsstufe: bei so verkleinerter Schrift sollen die engen Stellen passen, damit nach unten (70 %) noch Reserve bleibt
+const SYL_FLOOR = 0.7
+const MAX_PPB = 1200
+const densityCache: Cache<{ notes: number; comfy: number; min: number }> = new WeakMap()
+
+/** Dichte (Pixel je Schlag), die Noten allein und Noten mit Silben (bei 80 % bzw. 70 % Schrift) in den Folgetakten kA … kB brauchen. */
+function densityFor(layout: SongLayout, rows: Row[], seq: number[], kA: number, kB: number, lyricsAll: boolean, measure: Measure, key: string) {
+  return cached(densityCache, layout, key, () => {
+    const needs: Need[] = []
+    for (const bar of new Set(seq.slice(kA, kB + 1))) needs.push(...noteNeeds(layout, rows, bar))
+    const notes = requiredPpb(needs)
+    const textRows = rows.filter((r) => r.lyricPx > 0)
+    const level = (lv: number) => {
+      if (!textRows.length) return notes
+      return solvePpb(notes, Math.max(notes, MAX_PPB), (ppb) => textRows.every((r) => {
+        const { items } = rowSyllables(layout, r, seq, kA, kB, ppb, lyricsAll, null)
+        return placeSyllables(items, r.lyricPx, (t, px) => measure(t, px, r.own), { levels: [lv] }).ok
+      }))
+    }
+    const comfy = level(SYL_PLAN)
+    return { notes, comfy, min: Math.min(comfy, level(SYL_FLOOR)) }
+  })
+}
+
+const lyricCache: Cache<Map<string, Map<number, SylPlaced[]>>> = new WeakMap()
+
+function lyricsFor(layout: SongLayout, rows: Row[], seq: number[], ppb: number, lyricsAll: boolean, measure: Measure, breaks: { k0: number; n: number } | null, key: string) {
+  return cached(lyricCache, layout, key, () => {
+    const out = new Map<string, Map<number, SylPlaced[]>>()
+    for (const r of rows) {
+      if (!r.lyricPx) continue
+      const { items, ks } = rowSyllables(layout, r, seq, 0, seq.length - 1, ppb, lyricsAll, breaks)
+      const { placed } = placeSyllables(items, r.lyricPx, (t, px) => measure(t, px, r.own))
+      const byK = new Map<number, SylPlaced[]>()
+      placed.forEach((p, i) => { const l = byK.get(ks[i]); if (l) l.push(p); else byK.set(ks[i], [p]) })
+      out.set(r.id, byK)
+    }
+    return out
+  })
 }
 
 export interface DrawState {
@@ -183,13 +262,10 @@ export interface DrawState {
   hatch?: CanvasPattern | null
   /** Zahl der Wiederholung für Beschriftung */
   pageLabel?: string
-  /** Streckung der Zeile (Zeilenansicht füllt die Breite), sonst 1 */
-  scale?: number
 }
 
 /** x-Position eines Folge-Schlags. */
-export const xAt = (st: Pick<DrawState, 'geo' | 'startBeat' | 'anchorX' | 'scale'>, beat: number) =>
-  st.anchorX + (st.geo.space.pos(beat) - st.geo.space.pos(st.startBeat)) * (st.scale ?? 1)
+export const xAt = (st: Pick<DrawState, 'geo' | 'startBeat' | 'anchorX'>, beat: number) => st.anchorX + (beat - st.startBeat) * st.geo.ppb
 
 export function makeHatch(ctx: CanvasRenderingContext2D, pal: Palette): CanvasPattern | null {
   const c = document.createElement('canvas')
@@ -345,22 +421,15 @@ function contY(row: Row, midi: number): number {
   return row.staffBottom - ((step - row.layout.clef.bottomStep) * row.sp) / 2
 }
 
-/** Liedtext unter der eigenen Stimme: Silben am Notenbeginn, Trennstriche, Melisma-Linie; Strophe nach Durchgang. */
-function drawLyrics(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, vbars: { k: number; bar: number; shift: number }[], info: { time: number; times: number }[]) {
-  const items: { x: number; span: number; syl: Syllable }[] = []
-  const lyr = row.own ? row.layout.lyricsByBar : row.layout.readLyricsByBar
-  for (const vb of vbars) {
-    for (const l of lyr.get(vb.bar) ?? []) {
-      const syl = syllableForPass(l.lyrics, info[vb.k]?.time ?? 1)
-      if (!syl) continue
-      const x = xAt(st, l.start + vb.shift)
-      items.push({ x, span: xAt(st, l.start + vb.shift + l.dur) - x, syl })
-    }
-  }
+/** Liedtext unter einer Zeile: Silben an den vorberechneten Stellen (unter ihrer Note, bei Platzmangel zur Seite oder kleiner), Trennstriche nur wenn Platz ist, Melisma-Linien. */
+function drawLyrics(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, vbars: { k: number; bar: number; shift: number }[]) {
+  const byK = st.geo.lyrics.get(row.id)
+  if (!byK) return
+  const dx = st.anchorX - st.startBeat * st.geo.ppb // absolute Pixel (ab Schlag 0) → Bildschirm
+  const items: SylPlaced[] = []
+  for (const vb of vbars) items.push(...(byK.get(vb.k) ?? []))
   if (!items.length) return
   const fontOf = (px: number) => `${row.own ? 600 : 500} ${px}px ${SANS}`
-  const measure = (t: string, px: number) => { ctx.font = fontOf(px); return ctx.measureText(t).width }
-  const placed = placeLyrics(items, row.lyricPx, measure)
   const y = row.lyricBase
   const col = row.own ? st.pal.ink : st.pal.grey
   ctx.fillStyle = col
@@ -368,21 +437,23 @@ function drawLyrics(ctx: CanvasRenderingContext2D, st: DrawState, row: Row, vbar
   ctx.textAlign = 'left'
   ctx.textBaseline = 'alphabetic'
   ctx.lineWidth = Math.max(1.5, row.lyricPx * 0.07)
-  placed.forEach((p, i) => {
-    const next = placed[i + 1]
+  const ly = y - row.lyricPx * 0.12
+  items.forEach((p, i) => {
+    const next = items[i + 1]
     if (p.syl.melisma) {
-      ctx.beginPath(); ctx.moveTo(p.x, y - row.lyricPx * 0.12); ctx.lineTo(p.x + Math.max(6, p.span - 2), y - row.lyricPx * 0.12); ctx.stroke()
+      ctx.beginPath(); ctx.moveTo(p.left + dx, ly); ctx.lineTo(p.left + dx + Math.max(6, p.span - 2), ly); ctx.stroke()
       return
     }
     ctx.font = fontOf(p.px)
-    ctx.fillText(p.syl.text, p.x, y)
-    const end = p.x + ctx.measureText(p.syl.text).width
-    if (p.syl.hyphen && next && next.x - end > 8) {
+    ctx.fillText(p.syl.text, p.x + dx, y)
+    const end = p.x + dx + p.w
+    if (p.syl.hyphen && next && !next.syl.melisma && next.chain === p.chain) {
       const hw = ctx.measureText('-').width
-      ctx.fillText('-', (end + next.x) / 2 - hw / 2, y)
+      const gap = next.x + dx - end
+      if (gap >= hw + 3) ctx.fillText('-', end + (gap - hw) / 2, y)
     }
-    if (next?.syl.melisma && next.x - (p.x + p.span) < 6) { // Linie von der Silbe bis zu ihrem Notenende
-      ctx.beginPath(); ctx.moveTo(end + 3, y - row.lyricPx * 0.12); ctx.lineTo(Math.max(end + 6, p.x + p.span - 2), y - row.lyricPx * 0.12); ctx.stroke()
+    if (next?.syl.melisma && next.left - (p.left + p.span) < 6) { // Linie von der Silbe bis zu ihrem Notenende
+      ctx.beginPath(); ctx.moveTo(end + 3, ly); ctx.lineTo(Math.max(end + 6, p.left + dx + p.span - 2), ly); ctx.stroke()
     }
   })
 }
@@ -401,11 +472,9 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
   const own = geo.rows.find((r) => r.own)
   if (own) { ctx.fillStyle = pal.tint; ctx.fillRect(0, own.top, W_, own.height) }
 
-  const scale = st.scale ?? 1
-  const p0 = geo.space.pos(st.startBeat)
-  const fromBeat = geo.space.beatAt(p0 - (st.anchorX - geo.leftW) / scale) - 1
-  const toBeat = geo.space.beatAt(p0 + (W_ - st.anchorX) / scale) + 1
-  const X = (b: number) => st.anchorX + (geo.space.pos(b) - p0) * scale
+  const fromBeat = st.startBeat - (st.anchorX - geo.leftW) / geo.ppb - 1
+  const toBeat = st.startBeat + (W_ - st.anchorX) / geo.ppb + 1
+  const X = (b: number) => xAt(st, b)
 
   // ---- Inhalt rechts der festen Spalte ----
   ctx.save()
@@ -505,7 +574,7 @@ export function draw(ctx: CanvasRenderingContext2D, st: DrawState) {
         }
       }
     }
-    if (row.lyricPx) drawLyrics(ctx, st, row, vbars, info)
+    if (row.lyricPx) drawLyrics(ctx, st, row, vbars)
   }
 
   // Kopf: Taktzahlen (bei Wiederholung mit Durchgang), Studierbuchstaben, Akkorde
